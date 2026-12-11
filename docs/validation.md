@@ -20,7 +20,7 @@ The [test suite](../tests/test_xauusd.py) uses [frozen IC Markets XAUUSD candles
 
 With the synthetic 07:30 candle correction, the 14-range M15 mean changes from 12.31 to 13.31. A separate correction produces a prior-session high of 4,000.00 and low of 3,500.00. In both cases the incremental results must match a fresh full check at the same cutoff. Coverage tests distinguish an opening closure from an omitted trading bar for both M5 indicators. Plan tests reject nonpositive prices and malformed target lists.
 
-The suite compares the reconciled snapshot and rule history with a full replay of the same corrected candles. It also checks missing history, precision, session rollover, simultaneous cancellation, gross R arithmetic and the CLI snapshot chain.
+The suite compares the reconciled snapshot and rule history with a full replay of the same corrected candles. It also checks missing history, precision, session rollover, simultaneous cancellation, gross and net R arithmetic, decimal/provisional feed normalization, stage-specific invalidation, time expiry, field-to-field predicates, swing-zone clustering, DST/holiday schedule generation, position sizing, end-of-day journal grading (including ambiguous intrabar hits) and the CLI snapshot chain.
 
 ## Candle payload benchmark
 
@@ -28,7 +28,7 @@ The [benchmark](../tests/benchmark_tokens.py) counts tokens with `o200k_base` ov
 
 | Interval | Full candles | One-bar overlap | Candles revalidated locally | Full review output | Update output |
 |---|---:|---:|---:|---:|---:|
-| 08:15–08:46 | 9,859 | 426 | 9,859 | 795 | 253 |
-| 09:51–09:53 | 10,525 | 130 | 10,525 | 795 | 178 |
+| 08:15–08:46 | 9,859 | 426 | 9,859 | 1,243 | 253 |
+| 09:51–09:53 | 10,525 | 130 | 10,525 | 1,259 | 178 |
 
-For these fixture intervals the refresh covers the entire saved history because it contributes to the EMA, volatility or session extrema. Only the 178-token update needs to reach model context. Evidence requested for additional levels adds to that amount. This fixture lacks the 20 comparison sessions and full prior-session M5 coverage, so these numbers include the unavailable context statuses. A populated profile and its historical fetch windows have different costs. These measurements cover the candle-processing step. End-to-end usage also includes instructions, quotes, news, tool messages and the final review.
+For these fixture intervals the refresh covers the entire saved history because it contributes to the EMA, volatility or session extrema. The full review output includes up to 10 pre-clustered structural `zones` alongside context, coverage and recent bars; only the 178-token update needs to reach model context on quiet follow-ups. Evidence requested for additional levels adds to that amount. This fixture lacks the 20 comparison sessions and full prior-session M5 coverage, so these numbers include the unavailable context statuses. A populated profile and its historical fetch windows have different costs. These measurements cover the candle-processing step. End-to-end usage also includes instructions, quotes, news, tool messages and the final review.

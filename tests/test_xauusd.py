@@ -411,6 +411,332 @@ class Replay(unittest.TestCase):
             self.assertEqual(json.loads(p.stdout)["context"], full["context"])
             self.assertEqual(json.loads(base.read_text()), old)
 
+    def test_decimal_feed_and_provisional_flag(self):
+        int_req = request("09:51")
+        dec_req = copy.deepcopy(int_req)
+        dec_req["price_format"] = "decimal"
+        dec_req["provisional"] = True
+        for rows in dec_req["bars"].values():
+            for r in rows:
+                for k in x.FIELDS:
+                    r[k] = x.fmt(x.Decimal(r[k]) / x.SCALE, 2)
+        int_pkt, int_state = x.review(int_req)
+        dec_pkt, dec_state = x.review(dec_req)
+        self.assertNotIn("provisional", int_pkt)
+        self.assertTrue(dec_pkt["provisional"])
+        self.assertEqual(dec_state["bars"], int_state["bars"])
+        self.assertEqual(dec_pkt["context"], int_pkt["context"])
+        self.assertEqual(dec_pkt["zones"], int_pkt["zones"])
+        # Update with matching decimal format succeeds; switching format or provisional fails.
+        upd = copy.deepcopy(request("09:53", baseline=dec_state))
+        upd["price_format"] = "decimal"
+        upd["provisional"] = True
+        for rows in upd["bars"].values():
+            for r in rows:
+                for k in x.FIELDS:
+                    r[k] = x.fmt(x.Decimal(r[k]) / x.SCALE, 2)
+        upd_pkt, _ = x.review(upd, dec_state)
+        self.assertTrue(upd_pkt["provisional"])
+        bad_fmt = copy.deepcopy(upd)
+        bad_fmt["price_format"] = "ctrader_int"
+        with self.assertRaisesRegex(ValueError, "price_format changed"):
+            x.review(bad_fmt, dec_state)
+        bad_prov = copy.deepcopy(upd)
+        bad_prov["provisional"] = False
+        with self.assertRaisesRegex(ValueError, "provisional changed"):
+            x.review(bad_prov, dec_state)
+        # Reject excessive precision or boolean prices on decimal feeds.
+        bad_prec = copy.deepcopy(dec_req)
+        bad_prec["bars"]["M_5"][0]["close"] = "3650.123"
+        with self.assertRaisesRegex(ValueError, "precision"):
+            x.review(bad_prec)
+        bad_bool = copy.deepcopy(dec_req)
+        bad_bool["bars"]["M_5"][0]["close"] = True
+        with self.assertRaisesRegex(ValueError, "decimal"):
+            x.review(bad_bool)
+
+    def test_stage_invalidation_expiry_and_field_predicates(self):
+        # 1. Stage-specific invalidation: step 0 triggers, then step 1's invalid cancels failed retest.
+        r = request("08:46")
+        r["rules"] = [
+            {
+                "id": "bo_retest",
+                "after": at(11, "08:15"),
+                "steps": [
+                    {
+                        "period": "M_5",
+                        "all": [["high", ">=", "3665.00"], ["close", "<", "open"]],
+                    },
+                    {
+                        "period": "M_5",
+                        "all": [["low", "<=", "3600.00"]],
+                        "invalid": {
+                            "period": "M_5",
+                            "all": [["close", ">", "open"]],
+                        },
+                    },
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+            }
+        ]
+        pkt, _ = x.review(r)
+        evs = pkt["events"]["bo_retest"]
+        self.assertEqual([e[0] for e in evs], ["step", "invalidated"])
+        self.assertEqual(evs[0][1], at(11, "08:20"))
+        self.assertIn("open", evs[0][3])
+        self.assertIn("close", evs[0][3])
+        self.assertEqual(evs[1][2], "M_5")
+
+        # 2. Time expiry: pending setup expires at expires_at, does not expire if already triggered.
+        r_exp = request("08:46")
+        r_exp["rules"] = [
+            {
+                "id": "never_hits",
+                "after": at(11, "08:15"),
+                "expires_at": at(11, "08:30"),
+                "steps": [{"period": "M_5", "all": [["close", "<", "3000.00"]]}],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+            },
+            {
+                "id": "triggers_before_expiry",
+                "after": at(11, "08:15"),
+                "expires_at": at(11, "08:30"),
+                "steps": [
+                    {
+                        "period": "M_5",
+                        "all": [["high", ">=", "3665.00"], ["close", "<", "3660.00"]],
+                    }
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+            },
+        ]
+        pkt_exp, _ = x.review(r_exp)
+        self.assertEqual(
+            pkt_exp["events"]["never_hits"], [["expired", at(11, "08:30"), None, {}]]
+        )
+        self.assertEqual(
+            [e[0] for e in pkt_exp["events"]["triggers_before_expiry"]], ["triggered"]
+        )
+        # Before expiry, pending setup has not expired yet.
+        r_early = copy.deepcopy(r_exp)
+        r_early["asof"] = at(11, "08:25")
+        self.assertEqual(x.review(r_early)[0]["events"]["never_hits"], [])
+
+    def test_zones_detection_and_cli(self):
+        pkt, state = x.review(request("09:53"))
+        self.assertEqual(pkt["zone_tolerance"], "2.46")
+        self.assertTrue(pkt["zones"])
+        self.assertLessEqual(len(pkt["zones"]), 10)
+        # Zones must be ordered highest to lowest by midpoint.
+        mids = [
+            (x.Decimal(z["zone"][0]) + x.Decimal(z["zone"][1])) / 2
+            for z in pkt["zones"]
+        ]
+        self.assertEqual(mids, sorted(mids, reverse=True))
+        for z in pkt["zones"]:
+            self.assertLessEqual(
+                x.Decimal(z["zone"][1]) - x.Decimal(z["zone"][0]),
+                x.Decimal(pkt["zone_tolerance"]) * 2,
+            )
+            self.assertTrue(z["touches"] >= 2 or "H_1" in z["periods"])
+        # Standalone CLI mode matches check output.
+        self.assertEqual(
+            x.detect_zones(state),
+            {"tolerance": pkt["zone_tolerance"], "zones": pkt["zones"]},
+        )
+
+    def test_net_r_and_position_sizing(self):
+        plan = {
+            "direction": "short",
+            "entry": "3655.00",
+            "stop": "3659.50",
+            "targets": ["3647.30", "3646.17"],
+            "costs": {"spread": "0.12", "commission": "0.07", "slippage": "0.05"},
+        }
+        r = x.risk(plan, 2)
+        self.assertEqual(r["risk"], "4.50")
+        self.assertEqual(r["gross_R"], ["1.71", "1.96"])
+        self.assertEqual(r["cost"], "0.24")
+        self.assertEqual(r["net_risk"], "4.74")
+        self.assertEqual(r["net_R"], ["1.57", "1.81"])
+
+        sized = x.position_size(
+            {
+                "digits": 2,
+                "direction": "short",
+                "entry": "3655.00",
+                "stop": "3659.50",
+                "balance": "10000",
+                "risk_pct": "1.0",
+                "contract_size": "100",
+                "lot_step": "0.01",
+                "min_lot": "0.01",
+                "max_lot": "50.00",
+                "costs": {"spread": "0.12", "commission": "0.08"},
+            }
+        )
+        # Budget = 100, risk_per_oz = 4.70, 1 lot risk = 470 -> raw = 0.2128 -> floor 0.21
+        self.assertEqual(sized["risk_budget"], "100.00")
+        self.assertEqual(sized["risk_per_oz"], "4.70")
+        self.assertEqual(sized["lots"], "0.21")
+        self.assertEqual(sized["actual_risk_amount"], "98.70")
+        self.assertNotIn("below_min_lot", sized)
+
+        tiny = x.position_size(
+            {
+                "digits": 2,
+                "direction": "long",
+                "entry": "3650.00",
+                "stop": "3640.00",
+                "risk_amount": "5",
+                "contract_size": "100",
+                "lot_step": "0.01",
+                "min_lot": "0.01",
+                "max_lot": "10.00",
+            }
+        )
+        self.assertEqual(tiny["lots"], "0.00")
+        self.assertTrue(tiny["below_min_lot"])
+
+    def test_schedule_builder_dst_and_holidays(self):
+        # Test winter EST date (2026-12-11 Friday) with Thanksgiving holiday exclusions.
+        sched = x.build_schedule(
+            {
+                "preset": "ic_markets_xauusd",
+                "asof": "2026-12-11T13:38:00+07:00",
+                "comparison_count": 20,
+                "holidays": [
+                    {
+                        "date": "2026-11-26",
+                        "close_hm": "13:00",
+                        "exclude_comparison": True,
+                    },
+                    {
+                        "date": "2026-11-27",
+                        "close_hm": "13:45",
+                        "exclude_comparison": True,
+                    },
+                ],
+            }
+        )
+        self.assertEqual(sched["session"][0], at(10, "06:00"))
+        self.assertEqual(sched["session"][1], at(11, "06:00"))
+        # Friday's next session opens Sunday 18:00 NY = Monday 06:00 UTC+7.
+        self.assertEqual(sched["session"][2], at(14, "06:00"))
+        self.assertEqual(len(sched["comparison_sessions"]), 20)
+        # Verify DST spring-forward transition (2026-03-08 US DST starts -> 18:00 EDT = 22:00 UTC = 05:00 UTC+7).
+        dst_sched = x.build_schedule(
+            {
+                "preset": "ic_markets_xauusd",
+                "asof": "2026-03-10T10:00:00+07:00",
+                "comparison_count": 5,
+            }
+        )
+        # Monday 2026-03-09 session opened Sunday 2026-03-08 18:00 EDT = 2026-03-09 05:00+07.
+        mon_open = int(
+            datetime.fromisoformat("2026-03-09T05:00:00+07:00").timestamp() * 1000
+        )
+        tue_open = int(
+            datetime.fromisoformat("2026-03-10T05:00:00+07:00").timestamp() * 1000
+        )
+        self.assertEqual(dst_sched["session"][0], mon_open)
+        self.assertEqual(dst_sched["session"][1], tue_open)
+        # All breaks and sessions must be M5-aligned and strictly ordered.
+        for a, b in dst_sched["breaks"]:
+            self.assertLess(a, b)
+            self.assertEqual(a % x.PERIOD["M_5"], 0)
+            self.assertEqual(b % x.PERIOD["M_5"], 0)
+
+    def test_journal_grading_and_ambiguous_bar(self):
+        # Use fixture where setup triggers at 08:20 and later price hits targets or stop.
+        req = request("09:53")
+        # Add a second rule that triggers at 08:20 with tight TP & SL both inside the next bar -> ambiguous_bar.
+        m5_after = next(
+            r for r in req["bars"]["M_5"] if r["timestamp"] == at(11, "08:20")
+        )
+        mid_px = x.fmt(
+            x.Decimal(m5_after["high"] + m5_after["low"]) / (2 * x.SCALE), 2
+        )
+        tight_tp = x.fmt(x.Decimal(m5_after["low"]) / x.SCALE, 2)
+        tight_sl = x.fmt(x.Decimal(m5_after["high"]) / x.SCALE, 2)
+        req["rules"].append(
+            {
+                "id": "ambiguous",
+                "after": at(11, "08:15"),
+                "steps": [
+                    {
+                        "period": "M_5",
+                        "all": [["high", ">=", "3665.00"], ["close", "<", "3660.00"]],
+                    }
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+                "plan": {
+                    "direction": "short",
+                    "entry": mid_px,
+                    "stop": tight_sl,
+                    "targets": [tight_tp],
+                },
+            }
+        )
+        _, state = x.review(req)
+        report = x.grade_journal(state)
+        by_id = {item["id"]: item for item in report["setups"]}
+        self.assertEqual(by_id["fixture"]["status"], "invalidated")
+        self.assertEqual(by_id["fixture"]["triggered_at"], at(11, "08:20"))
+        self.assertIn(by_id["fixture"]["outcome"], ("stop", "tp1", "tp2", "open"))
+        self.assertEqual(by_id["ambiguous"]["outcome"], "ambiguous_bar")
+        self.assertEqual(by_id["ambiguous"]["first_hit_time"], at(11, "08:25"))
+
+    def test_new_cli_subcommands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable, ROOT / "scripts/xauusd.py", *args],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            req_path, snap_path = d / "req.json", d / "snap.json"
+            req_path.write_text(json.dumps(request("09:53")))
+            self.assertEqual(run("check", req_path, "--save", snap_path).returncode, 0)
+            z_res = run("zones", snap_path)
+            self.assertEqual(z_res.returncode, 0)
+            self.assertIn("zones", json.loads(z_res.stdout))
+            j_res = run("journal", snap_path)
+            self.assertEqual(j_res.returncode, 0)
+            self.assertEqual(len(json.loads(j_res.stdout)["setups"]), 1)
+            sched_path = d / "sched.json"
+            sched_path.write_text(
+                json.dumps(
+                    {"preset": "ic_markets_xauusd", "asof": "2026-12-11T13:38:00+07:00"}
+                )
+            )
+            s_res = run("schedule", sched_path)
+            self.assertEqual(s_res.returncode, 0)
+            self.assertEqual(len(json.loads(s_res.stdout)["comparison_sessions"]), 20)
+            size_path = d / "size.json"
+            size_path.write_text(
+                json.dumps(
+                    {
+                        "digits": 2,
+                        "direction": "long",
+                        "entry": "3650.00",
+                        "stop": "3645.00",
+                        "risk_amount": "100",
+                        "contract_size": "100",
+                        "lot_step": "0.01",
+                        "min_lot": "0.01",
+                        "max_lot": "10",
+                    }
+                )
+            )
+            sz_res = run("size", size_path)
+            self.assertEqual(sz_res.returncode, 0)
+            self.assertEqual(json.loads(sz_res.stdout)["lots"], "0.20")
+
 
 if __name__ == "__main__":
     unittest.main()
