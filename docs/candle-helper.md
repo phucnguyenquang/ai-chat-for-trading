@@ -1,0 +1,42 @@
+# Running the XAUUSD candle helper
+
+The Python 3.10+ CLI reads JSON files and emits compact JSON to stdout. Use a private temporary directory per review chain. Pass tool results through the orchestration layer directly to disk and return only stdout to the model. Printing raw tool responses or snapshot JSON into chat defeats the context saving. Keep snapshots available until the conversation no longer needs the baseline.
+
+## Input
+
+Supply the following fields on both commands. The [fixture builder](../tests/test_xauusd.py) constructs requests for both commands.
+
+| Field | Contract |
+|---|---|
+| instrument, feed, symbol, digits | Canonical instrument XAUUSD, verified broker/connection label, exact mapped symbol and broker decimal precision. |
+| asof | Review cutoff in UTC epoch milliseconds. Every input timestamp uses these units. |
+| session | Three absolute instants: previous session start, current session start, next session start. Compute boundaries using the selected session timezone and holiday calendar. Align session boundaries to the five-minute UTC grid. The current session includes its start and excludes the next session’s start. |
+| breaks | Verified nontrading intervals as half-open pairs covering the requested history, including weekends. An empty list means continuous trading within that window. If the schedule is unknown or bars straddle breaks on the UTC grid, use the manual workflow. |
+| since | Per-timeframe **inclusive** start of full baseline history. Keep it fixed throughout a chain. Supply H1 for both sessions, M15 with at least 15 completed bars, and M5 for the active decisions. |
+| bars | Object with keys H_1, M_15, M_5. Each contains native remote cTrader trendbars with timestamp (bar open), open, high, low and close as integer prices in units of 1/100000. Volume is optional and unused. The CLI discards forming bars. |
+| rules | Array of explicitly supported setup conditions, or an empty array. Keep rule definitions stable for an update chain. |
+
+A rule has a unique `id`, activation instant `after`, ordered `steps`, and a cancellation/invalidation predicate `invalid`. Each predicate has a `period` and an `all` list of triples such as `["close","<","3654.37"]`. Fields are open, high, low and close. Operators are <, <=, >, >=. Thresholds use **display prices**. Predicates in a step apply to the same completed candle. Successive steps require strictly later closes. Use separate steps if the plan permits touching a level on one bar and confirming on a later one. Only bars opening at or after activation are eligible. Invalidation applies even while pending and takes precedence at a simultaneous close. Each rule tracks one setup attempt. A trigger records technical confirmation, never an entry fill. Manually evaluate discretionary conditions, entry availability, intrabar sequencing, actual spreads and news.
+
+Optionally attach a `plan` with direction (long/short), reference entry, protective stop and targets ordered from nearest to farthest. These are display prices. Output risk and R exclude execution costs. Set the activation to the actual plan decision time. To register a newly authored setup, run check on the verified full snapshot with the updated rules and save a **new** baseline. Do not backdate a rule to infer a live signal.
+
+## Invocation and outputs
+
+~~~sh
+python3 scripts/xauusd.py check request.json --save baseline.json
+python3 scripts/xauusd.py window baseline.json
+python3 scripts/xauusd.py update refresh.json --baseline baseline.json --save next.json
+python3 scripts/xauusd.py evidence next.json --period M_5 --from-ms START --to-ms END
+~~~
+
+For each refresh, copy the baseline metadata, advance asof, and replace bars with the provider responses requested from the inclusive per-period opens returned by window. Paginate through cutoff if the provider caps bars. Earlier setup-dependent bars are deliberately re-read, including after a reported trigger or invalidation. A short one-bar overlap suffices only for timeframes without a longer rule dependency. Check, update and window work offline once their respective inputs are available.
+
+Check returns confirmed coverage as [first open, last open, count], recent candles as [open time, O, H, L, C], prior/current extrema as [price, timeframe, open time], the simple mean of 14 M15 true ranges, and rule events with close time, timeframe and matching values. Extrema cover completed bars through the cutoff. Add any later provisional high/low separately from a timestamped quote. Evidence selects specific completed bars by open time in [START, END). Use it to substantiate reactions, inspect changes or explore a missing target before publishing a plan.
+
+Update replays rules from activation against refreshed data. It emits added/retracted events, new bar counts, changed extrema and volatility, and timestamps of revised OHLC. Identical retries yield identical results against the same baseline. Passing the new snapshot forward prevents duplicate reporting. Inspect specific evidence if new bars or a revision could change a previously discussed level. Revisions outside requested windows cannot be detected automatically. If a zone depends on older bars, revalidate that interval separately and rebuild using full refreshed data if it changed.
+
+Writes use a fresh snapshot path. An existing output path, conflicting duplicate, off-grid bar, missing expected bar, changed feed/session/rules, or insufficient history fails the command. Resolve data gaps or use the documented manual/fallback path before publishing. The last verified baseline remains usable.
+
+## Verification
+
+Run the [replay tests and token benchmark](validation.md) from the repository root. They exercise both CLI paths with the same historical candle fixture.
