@@ -179,9 +179,12 @@ def build_schedule(req: dict[str, Any]) -> dict[str, Any]:
     if relevant and relevant[-1][1] < next_open:
         breaks.append([relevant[-1][1], next_open])
 
+    is_open = not any(a <= asof_ms < b for a, b in breaks)
     out: dict[str, Any] = {
         "timezone": cfg["timezone"],
         "asof": asof_ms,
+        "market_open": is_open,
+        "current_session_close": current_close,
         "session": [prior_open, current_open, next_open],
         "breaks": breaks,
         "comparison_sessions": comparison,

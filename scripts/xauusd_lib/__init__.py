@@ -20,6 +20,7 @@ from .indicators import (
     anchored_m5_vwap,
     extremes,
     hourly_ema20,
+    is_market_open,
     killzone_context,
     missing_m5_prefix,
     prior_session_close,
@@ -36,6 +37,7 @@ from .journal import grade_journal
 from .ledger import record_snapshot_to_ledger, summarize_ledger
 from .pricing import (
     fmt,
+    intervening_zones,
     normalize_bar_price,
     normalize_quote,
     parse_costs,
@@ -43,7 +45,14 @@ from .pricing import (
     price,
     risk,
 )
-from .reconcile import evidence_row, fetch_from, reconcile, review, validate
+from .reconcile import (
+    evidence_row,
+    fetch_from,
+    reconcile,
+    register_rules,
+    review,
+    validate,
+)
 from .rules import events, matches, predicate_evidence, validate_predicate
 from .schedule import (
     build_schedule,
@@ -82,6 +91,8 @@ __all__ = [
     "grade_journal",
     "hourly_ema20",
     "ingest_feed",
+    "intervening_zones",
+    "is_market_open",
     "killzone_context",
     "main",
     "matches",
@@ -97,6 +108,7 @@ __all__ = [
     "publish",
     "reconcile",
     "record_snapshot_to_ledger",
+    "register_rules",
     "relative_volume",
     "require",
     "review",

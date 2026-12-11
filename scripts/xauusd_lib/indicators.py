@@ -13,6 +13,11 @@ from .pricing import fmt, price
 from .schedule import compute_ny_killzones
 
 
+def is_market_open(req: dict[str, Any], asof_ms: int | None = None) -> bool:
+    ts = req["asof"] if asof_ms is None else asof_ms
+    return not any(a <= ts < b for a, b in req["breaks"])
+
+
 def trading(req: dict[str, Any], t: int, step: int) -> bool:
     for a, b in req["breaks"]:
         if a < t + step and t < b:
@@ -317,10 +322,11 @@ def killzone_context(s: dict[str, Any]) -> dict[str, Any] | None:
     if not kz_bounds:
         return None
     asof = s["asof"]
-    active = "rollover"
+    open_now = is_market_open(s, asof)
+    active = "rollover" if open_now else "closed"
     ranges: dict[str, Any] = {}
     for name, (kz_start, kz_end) in kz_bounds.items():
-        if kz_start <= asof < kz_end:
+        if open_now and kz_start <= asof < kz_end:
             active = name
         if asof >= kz_start + PERIOD["M_5"]:
             ext = extremes(s, kz_start, min(kz_end, asof))
@@ -330,11 +336,12 @@ def killzone_context(s: dict[str, Any]) -> dict[str, Any] | None:
                     "low": ext["low"][0],
                     "complete": asof >= kz_end,
                 }
-    rollover_risk = (
+    rollover_risk = open_now and (
         asof >= session_close - 3 * PERIOD["M_5"]
         or asof < current_open + 3 * PERIOD["M_5"]
     )
     out: dict[str, Any] = {
+        "market_open": open_now,
         "active": active,
         "rollover_risk": rollover_risk,
         "ranges": ranges,

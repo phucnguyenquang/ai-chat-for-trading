@@ -115,8 +115,8 @@ def detect_zones(
             best["first_open"] = min(best["first_open"], ts)
             best["latest_open"] = max(best["latest_open"], ts)
 
-    # Enrich matching clusters with standalone boundary anchors (e.g. opening-bar extremes or PDC)
-    # without altering 1-touch M5 noise filtering unless an anchor clusters with pivots or is H_1.
+    # Enrich matching clusters with standalone boundary anchors (e.g. opening-bar extremes or PDC),
+    # or promote isolated PDH/PDL/session extremes into standalone zones using verified multi-TF touches.
     for px_i, side, p_name, ts, tag in standalone_anchors:
         best = None
         best_dist = None
@@ -138,6 +138,35 @@ def detect_zones(
                 best["latest_open"] = max(best["latest_open"], ts)
             best["anchors"].add(tag)
             best["score"] += 3
+        elif side in ("high", "low"):
+            touched_periods: set[str] = set()
+            latest_ts = ts
+            first_ts = ts
+            for tf in ("H_1", "M_15", "M_5"):
+                min_ts = 0 if tf == "H_1" else prior
+                matching = [
+                    r["timestamp"]
+                    for r in s["bars"][tf]
+                    if r["timestamp"] >= min_ts and r[side] == px_i
+                ]
+                if matching:
+                    touched_periods.add(tf)
+                    first_ts = min(first_ts, min(matching))
+                    latest_ts = max(latest_ts, max(matching))
+            if len(touched_periods) >= 2 or "H_1" in touched_periods:
+                clusters.append(
+                    {
+                        "low": px_i,
+                        "high": px_i,
+                        "sides": {side},
+                        "periods": touched_periods,
+                        "touches": len(touched_periods),
+                        "score": sum(PERIOD_WEIGHTS[tf] for tf in touched_periods) + 3,
+                        "anchors": {tag},
+                        "first_open": first_ts,
+                        "latest_open": latest_ts,
+                    }
+                )
 
     candidates = [
         c for c in clusters if c["touches"] >= 2 or "H_1" in c["periods"]

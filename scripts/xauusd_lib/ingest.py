@@ -58,7 +58,26 @@ def _parse_bar_timestamp(raw: dict[str, Any]) -> int:
     raise ValueError("bar missing timestamp / utcTimestampInMinutes / time")
 
 
-def _normalize_raw_bar(raw: dict[str, Any], price_format: str) -> dict[str, Any]:
+def _normalize_raw_bar(raw: Any, price_format: str) -> dict[str, Any]:
+    if isinstance(raw, (list, tuple)):
+        require(
+            len(raw) in (5, 6),
+            "array bar must be [timestamp, open, high, low, close] or include volume",
+            code="INVALID_OHLC",
+        )
+        ts = _parse_bar_timestamp({"timestamp": raw[0]})
+        arr_bar: dict[str, Any] = {
+            "timestamp": ts,
+            "open": raw[1],
+            "high": raw[2],
+            "low": raw[3],
+            "close": raw[4],
+        }
+        if len(raw) == 6 and raw[5] is not None:
+            arr_bar["volume"] = int(raw[5])
+        return arr_bar
+
+    require(isinstance(raw, dict), "raw bar must be an object or OHLCV array", code="INVALID_OHLC")
     ts = _parse_bar_timestamp(raw)
     # Handle cTrader OpenAPI relative delta trendbars (low + deltaOpen/deltaHigh/deltaClose).
     if (
@@ -96,15 +115,28 @@ def _normalize_raw_bar(raw: dict[str, Any], price_format: str) -> dict[str, Any]
 
 def _extract_quote_dict(payload: Any) -> dict[str, Any]:
     if isinstance(payload, dict):
+        if payload.get("errorCode") or payload.get("error"):
+            err_msg = payload.get("error") or payload.get("description") or payload.get("errorCode")
+            require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
         if "bid" in payload and "ask" in payload:
             return payload
         for key in ("quote", "spot", "data", "result"):
             inner = payload.get(key)
-            if isinstance(inner, dict) and "bid" in inner and "ask" in inner:
-                return inner
-            if isinstance(inner, list) and inner and isinstance(inner[0], dict) and "bid" in inner[0]:
-                return inner[0]
-    raise ValueError("unrecognized quote payload shape")
+            if isinstance(inner, dict):
+                if inner.get("errorCode") or inner.get("error"):
+                    err_msg = inner.get("error") or inner.get("description") or inner.get("errorCode")
+                    require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
+                if "bid" in inner and "ask" in inner:
+                    return inner
+            if isinstance(inner, list) and inner and isinstance(inner[0], dict):
+                first = inner[0]
+                if first.get("errorCode") or first.get("error"):
+                    err_msg = first.get("error") or first.get("description") or first.get("errorCode")
+                    require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
+                if "bid" in first and "ask" in first:
+                    return first
+    require(False, "unrecognized quote payload shape", code="QUOTE_ERROR")
+    return {}
 
 
 def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -230,9 +262,12 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
             _resolve_path(cfg["quote_file"], base_dir).read_text(encoding="utf-8")
         )
         raw_quote = _extract_quote_dict(q_payload)
+    open_now = not any(a <= asof_ms < b for a, b in breaks)
     if raw_quote is not None:
         req_out["quote"] = raw_quote
-        quote_summary = normalize_quote(raw_quote, digits, price_format, asof_ms)
+        quote_summary = normalize_quote(
+            raw_quote, digits, price_format, asof_ms, market_open=open_now
+        )
 
     meta: dict[str, Any] = {
         "status": "ok",
@@ -240,6 +275,7 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         "feed": feed,
         "symbol": symbol,
         "asof": asof_ms,
+        "market_open": open_now,
         "fast_window": bool(fast and baseline is not None),
         "bar_counts": {p: len(rows) for p, rows in merged_bars.items()},
     }

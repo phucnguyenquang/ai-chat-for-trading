@@ -15,7 +15,7 @@ from .io_utils import publish, write_atomic
 from .journal import grade_journal
 from .ledger import DEFAULT_LEDGER, record_snapshot_to_ledger, summarize_ledger
 from .pricing import position_size
-from .reconcile import evidence_row, fetch_from, review
+from .reconcile import evidence_row, fetch_from, register_rules, review
 from .schedule import build_schedule
 from .schema import get_schema
 from .zones import detect_zones
@@ -50,6 +50,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
             "size",
             "journal",
             "ingest",
+            "register",
             "ledger",
             "schema",
         ],
@@ -58,6 +59,8 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--save", type=Path)
     parser.add_argument("--out", type=Path)
+    parser.add_argument("--rules", type=Path)
+    parser.add_argument("--blackouts", type=Path)
     parser.add_argument("--fast", action="store_true")
     parser.add_argument("--period", choices=PERIOD)
     parser.add_argument("--from-ms", type=int)
@@ -94,6 +97,23 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
         return summarize_ledger(args.ledger)
 
     req = _load_input(args.input, args.mode)
+
+    if args.mode == "register":
+        require(
+            args.rules is not None and args.save is not None and not args.baseline,
+            "register requires SNAPSHOT, --rules and --save",
+            code="INVALID_CLI_ARGS",
+        )
+        assert args.rules is not None and args.save is not None
+        reg_payload = json.loads(args.rules.read_text(encoding="utf-8"))
+        bo_override = (
+            json.loads(args.blackouts.read_text(encoding="utf-8"))
+            if args.blackouts is not None
+            else None
+        )
+        out, new_state = register_rules(req, reg_payload, bo_override)
+        publish(args.save, new_state)
+        return out
 
     if args.mode == "ingest":
         require(

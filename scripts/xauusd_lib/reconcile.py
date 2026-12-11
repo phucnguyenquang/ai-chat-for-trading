@@ -9,6 +9,7 @@ from .constants import FIELDS, PERIOD, PRICE_FORMATS, SCALE
 from .errors import HelperError, require
 from .indicators import (
     hourly_ema20,
+    is_market_open,
     killzone_context,
     relative_volume,
     session_vwap,
@@ -17,7 +18,7 @@ from .indicators import (
     trading,
     volatility_regime,
 )
-from .pricing import fmt, normalize_bar_price, normalize_quote, risk
+from .pricing import fmt, intervening_zones, normalize_bar_price, normalize_quote, risk
 from .rules import events, validate_blackouts, validate_predicate
 from .zones import detect_zones
 
@@ -102,7 +103,13 @@ def validate(req: dict[str, Any]) -> None:
         previous_end = b
 
     if req.get("quote") is not None:
-        normalize_quote(req["quote"], digits, price_format, req["asof"])
+        normalize_quote(
+            req["quote"],
+            digits,
+            price_format,
+            req["asof"],
+            market_open=is_market_open(req),
+        )
     if req.get("blackout_windows") is not None:
         validate_blackouts(req["blackout_windows"])
 
@@ -331,14 +338,35 @@ def _build_context(s: dict[str, Any], tr14_mean: str) -> dict[str, Any]:
     return ctx
 
 
+def _compute_plan_warnings(
+    rules: list[dict[str, Any]],
+    zones: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    warnings: dict[str, dict[str, Any]] = {}
+    for r in rules:
+        if "plan" not in r:
+            continue
+        blocking = intervening_zones(r["plan"], zones)
+        if blocking:
+            warnings[r["id"]] = {"intervening_zones": blocking}
+    return warnings
+
+
 def review(
     req: dict[str, Any],
     old: dict[str, Any] | None = None,
     fast: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     price_format = req.get("price_format", "ctrader_int")
+    open_now = is_market_open(req)
     quote_summary = (
-        normalize_quote(req["quote"], req["digits"], price_format, req["asof"])
+        normalize_quote(
+            req["quote"],
+            req["digits"],
+            price_format,
+            req["asof"],
+            market_open=open_now,
+        )
         if req.get("quote") is not None
         else None
     )
@@ -347,13 +375,15 @@ def review(
     tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
     if s.get("provisional"):
         tick["provisional"] = True
+    if not open_now:
+        tick["market_open"] = False
     if quote_summary is not None:
         tick["quote"] = quote_summary
     tick["context"] = _build_context(s, metrics["M15_TR14_mean"])
     states = {r["id"]: events(s, r) for r in s["rules"]}
+    zone_info = detect_zones(s, metrics["M15_TR14_mean"])
     if old is None:
         tick.update(metrics)
-        zone_info = detect_zones(s, metrics["M15_TR14_mean"])
         tick["zone_tolerance"] = zone_info["tolerance"]
         tick["zones"] = zone_info["zones"]
         tick["coverage"] = {
@@ -371,6 +401,9 @@ def review(
             for r in s["rules"]
             if "plan" in r
         }
+        warnings = _compute_plan_warnings(s["rules"], zone_info["zones"])
+        if warnings:
+            tick["plan_warnings"] = warnings
     else:
         tick["baseline"] = old["asof"]
         tick["new"] = {
@@ -378,6 +411,10 @@ def review(
         }
         before = summary(old)
         tick.update({k: v for k, v in metrics.items() if before[k] != v})
+        old_zones = detect_zones(old, before["M15_TR14_mean"])
+        if zone_info != old_zones:
+            tick["zone_tolerance"] = zone_info["tolerance"]
+            tick["zones"] = zone_info["zones"]
         for rule in s["rules"]:
             key = rule["id"]
             earlier = events(old, rule)
@@ -398,3 +435,90 @@ def review(
             if spread_checks:
                 tick["spread_ok"] = spread_checks
     return tick, s
+
+
+def register_rules(
+    snapshot: dict[str, Any],
+    reg_payload: list[dict[str, Any]] | dict[str, Any],
+    blackouts_override: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Register or append setup rules and blackout windows onto a verified snapshot.
+
+    Enforces anti-backdating in code: newly added or modified rules must activate
+    at or after snapshot['asof']. Unmodified rules already in snapshot are preserved.
+    """
+    if isinstance(reg_payload, list):
+        incoming_rules = reg_payload
+        append_mode = False
+        incoming_blackouts = blackouts_override
+    else:
+        require(
+            isinstance(reg_payload, dict) and isinstance(reg_payload.get("rules"), list),
+            "register payload must be a rules list or object with 'rules'",
+            code="INVALID_REGISTER",
+        )
+        incoming_rules = list(reg_payload["rules"])
+        append_mode = bool(reg_payload.get("append", False))
+        incoming_blackouts = (
+            blackouts_override
+            if blackouts_override is not None
+            else reg_payload.get("blackout_windows")
+        )
+
+    existing_by_id = {r["id"]: r for r in snapshot.get("rules", [])}
+    if append_mode:
+        merged_rules = list(snapshot.get("rules", []))
+        for r in incoming_rules:
+            require(
+                r.get("id") not in existing_by_id,
+                f"duplicate rule id in append mode: {r.get('id')}",
+                code="INVALID_RULE_ID",
+            )
+            merged_rules.append(r)
+    else:
+        merged_rules = list(incoming_rules)
+
+    asof = snapshot["asof"]
+    for r in merged_rules:
+        r_id = r.get("id")
+        if r_id in existing_by_id and existing_by_id[r_id] == r:
+            continue
+        require(
+            type(r.get("after")) is int and r["after"] >= asof,
+            f"cannot backdate newly registered rule '{r_id}' before snapshot asof ({asof})",
+            code="BACKDATED_RULE",
+            rule_id=r_id,
+            after=r.get("after"),
+            asof=asof,
+        )
+
+    new_state = {**snapshot, "rules": merged_rules}
+    # Snapshots store canonical ctrader_int bars internally even when original feed was decimal.
+    validate_view = {**new_state, "price_format": "ctrader_int"}
+    if incoming_blackouts is not None:
+        new_state["blackout_windows"] = validate_blackouts(incoming_blackouts)
+        validate_view["blackout_windows"] = new_state["blackout_windows"]
+
+    validate(validate_view)
+
+    zone_info = detect_zones(new_state)
+    states = {r["id"]: events(new_state, r) for r in merged_rules}
+    plans_out = {
+        r["id"]: risk(r["plan"], new_state["digits"])
+        for r in merged_rules
+        if "plan" in r
+    }
+    warnings = _compute_plan_warnings(merged_rules, zone_info["zones"])
+    out: dict[str, Any] = {
+        "feed": new_state["feed"],
+        "symbol": new_state["symbol"],
+        "asof": asof,
+        "registered_rules": [r["id"] for r in merged_rules],
+        "events": states,
+        "plans": plans_out,
+    }
+    if "blackout_windows" in new_state:
+        out["blackout_count"] = len(new_state["blackout_windows"])
+    if warnings:
+        out["plan_warnings"] = warnings
+    return out, new_state

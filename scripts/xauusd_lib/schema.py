@@ -224,6 +224,22 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "blackout_windows": {"type": "array"},
         },
     },
+    "register": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "XAUUSD Register Rules Payload",
+        "oneOf": [
+            {"type": "array"},
+            {
+                "type": "object",
+                "required": ["rules"],
+                "properties": {
+                    "append": {"type": "boolean"},
+                    "rules": {"type": "array"},
+                    "blackout_windows": {"type": "array"},
+                },
+            },
+        ],
+    },
 }
 
 

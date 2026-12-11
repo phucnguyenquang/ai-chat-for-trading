@@ -69,8 +69,20 @@ def normalize_bar_price(value: Any, digits: int, price_format: str) -> int:
     return int(d * SCALE)
 
 
-def normalize_quote(quote: Any, digits: int, price_format: str, asof: int) -> dict[str, Any]:
+def normalize_quote(
+    quote: Any,
+    digits: int,
+    price_format: str,
+    asof: int,
+    *,
+    market_open: bool = True,
+    stale_after_ms: int = 60_000,
+) -> dict[str, Any]:
     require(isinstance(quote, dict), "quote must be an object", code="INVALID_QUOTE")
+    if quote.get("errorCode") or quote.get("error"):
+        err_msg = quote.get("error") or quote.get("description") or quote.get("errorCode")
+        require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
+    require("bid" in quote and "ask" in quote, "quote requires both bid and ask", code="QUOTE_ERROR")
     q_fmt = quote.get("price_format", price_format)
     require(q_fmt in ("ctrader_int", "decimal"), "invalid quote price_format", code="INVALID_QUOTE")
     bid_i = normalize_bar_price(quote["bid"], digits, q_fmt)
@@ -87,8 +99,11 @@ def normalize_quote(quote: Any, digits: int, price_format: str, asof: int) -> di
     if "timestamp" in quote and quote["timestamp"] is not None:
         ts = quote["timestamp"]
         require(type(ts) is int and ts > 0, "invalid quote timestamp", code="INVALID_QUOTE")
+        age = asof - ts
         out["timestamp"] = ts
-        out["age_ms"] = asof - ts
+        out["age_ms"] = age
+        if market_open and age > stale_after_ms:
+            out["stale"] = True
     return out
 
 
@@ -193,6 +208,24 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
             out["spread_ok"] = price(quote_summary["spread"]) <= max_sp
 
     return out
+
+
+def intervening_zones(
+    plan: dict[str, Any],
+    zones: list[dict[str, Any]],
+) -> list[list[str]]:
+    """Return structural zones lying strictly between reference entry and TP1."""
+    entry_d = price(plan["entry"])
+    tp1_d = price(plan["targets"][0])
+    lo, hi = (entry_d, tp1_d) if entry_d < tp1_d else (tp1_d, entry_d)
+    blocking: list[list[str]] = []
+    for z in zones:
+        z_lo, z_hi = price(z["zone"][0]), price(z["zone"][1])
+        # Strictly inside (entry, tp1): zone does not contain entry and does not contain tp1,
+        # yet overlaps the open travel path between entry and tp1.
+        if z_lo > lo and z_hi < hi:
+            blocking.append(list(z["zone"]))
+    return blocking
 
 
 def position_size(req: dict[str, Any]) -> dict[str, Any]:

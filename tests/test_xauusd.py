@@ -1227,6 +1227,205 @@ class Replay(unittest.TestCase):
         self.assertEqual(g_item["stopped_at"], t0 + 900000)
         self.assertNotIn("realized_gross_R", g_item)
 
+    def test_register_closed_market_array_ingest_stale_quote_and_plan_warnings(self):
+        # 1. Closed-market weekend schedule & review flags (Saturday 2026-12-12 12:00+07)
+        sat_sched = x.build_schedule(
+            {"preset": "ic_markets_xauusd", "asof": "2026-12-12T12:00:00+07:00"}
+        )
+        self.assertFalse(sat_sched["market_open"])
+
+        # Early holiday/weekend closure from 09:00+07 onward -> market_open is False & killzones.active == 'closed'
+        closed_req = request("09:30")
+        closed_req["breaks"].append([at(11, "09:00"), at(12, "06:00")])
+        for tf in x.PERIOD:
+            closed_req["bars"][tf] = [
+                r for r in closed_req["bars"][tf] if r["timestamp"] < at(11, "09:00")
+            ]
+        closed_pkt, _ = x.review(closed_req)
+        self.assertFalse(closed_pkt["market_open"])
+        self.assertEqual(closed_pkt["context"]["killzones"]["active"], "closed")
+        self.assertFalse(closed_pkt["context"]["killzones"]["rollover_risk"])
+
+        # 2. Stale quote (>60s old during open market) & broker QUOTE_ERROR rejection
+        stale_req = request("09:53")
+        stale_req["quote"] = {
+            "bid": 364850000,
+            "ask": 364865000,
+            "timestamp": at(11, "09:50"),  # 3 minutes old
+        }
+        stale_pkt, _ = x.review(stale_req)
+        self.assertTrue(stale_pkt["quote"]["stale"])
+        with self.assertRaisesRegex(ValueError, "broker quote error"):
+            x.normalize_quote({"errorCode": "SYMBOL_NOT_FOUND"}, 2, "ctrader_int", at(11, "09:53"))
+
+        # 3. Conditional zones diff on update: omitted on quiet 09:51->09:53, emitted on active 08:15->08:46
+        _, base_quiet = x.review(request("09:51"))
+        quiet_upd, _ = x.review(request("09:53", baseline=base_quiet), base_quiet)
+        self.assertNotIn("zones", quiet_upd)
+
+        _, base_active = x.review(request("08:15"))
+        active_upd, _ = x.review(request("08:46", baseline=base_active), base_active)
+        self.assertIn("zones", active_upd)
+
+        # 4. Isolated opening-bar session_high far above all 3-bar pivots becomes a standalone anchored zone
+        iso_req = request("08:15")
+        open_ts = iso_req["session"][1]
+        for tf in ("H_1", "M_15", "M_5"):
+            for r in iso_req["bars"][tf]:
+                if r["timestamp"] == open_ts:
+                    r["high"] = 395000000  # Opening spike far above 3-bar fractals
+        iso_zones = x.detect_zones(x.reconcile(iso_req)[0], limit=25)["zones"]
+        self.assertTrue(
+            any("session_high" in z.get("anchors", []) and z["zone"] == ["3950.00", "3950.00"] for z in iso_zones)
+        )
+
+        # 5. CLI two-pass check -> register (anti-backdating + plan_warnings.intervening_zones + mid-session append)
+        #    and OHLCV array bar ingestion
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable, ROOT / "scripts/xauusd.py", *args],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # Ingest decimal [ts, O, H, L, C, V] array bars
+            for p in x.PERIOD:
+                arr_rows = [
+                    [
+                        r["timestamp"],
+                        x.fmt(x.Decimal(r["open"]) / x.SCALE, 2),
+                        x.fmt(x.Decimal(r["high"]) / x.SCALE, 2),
+                        x.fmt(x.Decimal(r["low"]) / x.SCALE, 2),
+                        x.fmt(x.Decimal(r["close"]) / x.SCALE, 2),
+                        r.get("volume", 15),
+                    ]
+                    for r in RAW[p]
+                ]
+                (d / f"{p}_arr.json").write_text(json.dumps(arr_rows))
+
+            base_req = request("09:51")
+            ing_cfg = d / "ing_arr.json"
+            req_out = d / "req_draft.json"
+            draft_snap = d / "draft.json"
+            reg_snap = d / "baseline.json"
+            next_snap = d / "next.json"
+            appended_snap = d / "appended.json"
+
+            ing_cfg.write_text(
+                json.dumps(
+                    {
+                        "feed": "TradingView fallback",
+                        "symbol": "OANDA:XAUUSD",
+                        "digits": 2,
+                        "price_format": "decimal",
+                        "provisional": True,
+                        "asof": at(11, "09:51"),
+                        "since": base_req["since"],
+                        "comparison_sessions": [],
+                        "schedule_config": {"preset": "ic_markets_xauusd"},
+                        "bars_files": {p: f"{p}_arr.json" for p in x.PERIOD},
+                    }
+                )
+            )
+            self.assertEqual(run("ingest", ing_cfg, "--out", req_out).returncode, 0)
+            chk_res = run("check", req_out, "--save", draft_snap)
+            self.assertEqual(chk_res.returncode, 0, chk_res.stderr)
+
+            # Reject backdated rule (after < draft.asof)
+            backdated_path = d / "backdated.json"
+            backdated_path.write_text(
+                json.dumps(
+                    [
+                        {
+                            "id": "backdated",
+                            "after": at(11, "08:15"),
+                            "steps": [{"period": "M_5", "all": [["close", "<", "3660.00"]]}],
+                            "invalid": {"period": "M_15", "all": [["close", ">", "3700.00"]]},
+                        }
+                    ]
+                )
+            )
+            bd_res = run("register", draft_snap, "--rules", backdated_path, "--save", d / "fail.json")
+            self.assertNotEqual(bd_res.returncode, 0)
+            self.assertEqual(json.loads(bd_res.stderr)["error_code"], "BACKDATED_RULE")
+
+            # Valid registration at asof with a wide target that crosses intervening resistance zones -> plan_warnings!
+            valid_rules_path = d / "valid_rules.json"
+            valid_rules_path.write_text(
+                json.dumps(
+                    {
+                        "rules": [
+                            {
+                                "id": "long_across_zones",
+                                "after": at(11, "09:51"),
+                                "steps": [{"period": "M_5", "all": [["close", ">", "3650.00"]]}],
+                                "invalid": {"period": "M_15", "all": [["close", "<", "3640.00"]]},
+                                "plan": {
+                                    "direction": "long",
+                                    "entry": "3648.00",
+                                    "stop": "3643.00",
+                                    "targets": ["3700.00"],
+                                },
+                            }
+                        ],
+                        "blackout_windows": [
+                            {"start": at(11, "21:25"), "end": at(11, "21:55"), "label": "Goolsbee"}
+                        ],
+                    }
+                )
+            )
+            reg_res = run("register", draft_snap, "--rules", valid_rules_path, "--save", reg_snap)
+            self.assertEqual(reg_res.returncode, 0, reg_res.stderr)
+            reg_out = json.loads(reg_res.stdout)
+            self.assertEqual(reg_out["registered_rules"], ["long_across_zones"])
+            self.assertEqual(reg_out["blackout_count"], 1)
+            self.assertIn("long_across_zones", reg_out.get("plan_warnings", {}))
+
+            # Advance via ingest + update to 09:53, then append a second mid-session setup via register!
+            upd_ing_cfg = d / "upd_ing.json"
+            upd_req_out = d / "upd_req.json"
+            upd_ing_cfg.write_text(
+                json.dumps(
+                    {
+                        "baseline_file": str(reg_snap),
+                        "asof": at(11, "09:53"),
+                        "bars_files": {p: f"{p}_arr.json" for p in x.PERIOD},
+                    }
+                )
+            )
+            self.assertEqual(run("ingest", upd_ing_cfg, "--out", upd_req_out, "--fast").returncode, 0)
+            self.assertEqual(
+                run("update", upd_req_out, "--baseline", reg_snap, "--save", next_snap, "--fast").returncode,
+                0,
+            )
+
+            append_path = d / "append.json"
+            append_path.write_text(
+                json.dumps(
+                    {
+                        "append": True,
+                        "rules": [
+                            {
+                                "id": "mid_session_short",
+                                "after": at(11, "09:53"),
+                                "steps": [{"period": "M_5", "all": [["close", "<", "3646.00"]]}],
+                                "invalid": {"period": "M_15", "all": [["close", ">", "3660.00"]]},
+                            }
+                        ],
+                    }
+                )
+            )
+            app_res = run("register", next_snap, "--rules", append_path, "--save", appended_snap)
+            self.assertEqual(app_res.returncode, 0, app_res.stderr)
+            self.assertEqual(
+                json.loads(app_res.stdout)["registered_rules"],
+                ["long_across_zones", "mid_session_short"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
