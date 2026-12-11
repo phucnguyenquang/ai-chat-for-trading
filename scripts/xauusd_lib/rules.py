@@ -26,7 +26,7 @@ def validate_blackouts(windows: Any) -> list[dict[str, Any]]:
             isinstance(item, dict)
             and type(item.get("start")) is int
             and type(item.get("end")) is int
-            and item["start"] < item["end"],
+            and item["start"] <= item["end"],
             "invalid blackout window bounds",
             code="INVALID_BLACKOUT",
         )

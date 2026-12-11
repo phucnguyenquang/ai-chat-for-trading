@@ -6,7 +6,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from .constants import PERIOD_WEIGHTS, SCALE
-from .indicators import extremes, prior_session_close, summary
+from .indicators import summary
 from .pricing import fmt
 
 
@@ -14,11 +14,14 @@ def detect_zones(
     s: dict[str, Any],
     tr14_mean: str | None = None,
     limit: int = 10,
+    metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if metrics is None:
+        metrics = summary(s)
     if tr14_mean is None:
-        tr14_mean = summary(s)["M15_TR14_mean"]
+        tr14_mean = str(metrics["M15_TR14_mean"])
     digits = s["digits"]
-    prior, current, _ = s["session"]
+    prior = s["session"][0]
     tick = Decimal(1).scaleb(-digits)
     tol_dec = max(
         tick,
@@ -47,16 +50,16 @@ def detect_zones(
 
     # Seed verified boundary anchors (PDH, PDL, PDC, session_high, session_low).
     anchor_points: list[tuple[int, str, str, int, str]] = []
-    prior_ext = extremes(s, prior, current)
+    prior_ext = metrics["prior"]
     if prior_ext is not None:
         for side_key, tag in (("high", "pdh"), ("low", "pdl")):
             px_str, p_name, ts = prior_ext[side_key]
             anchor_points.append((int(Decimal(px_str) * SCALE), side_key, p_name, ts, tag))
-    pdc = prior_session_close(s)
+    pdc = prior_ext.get("close") if prior_ext else None
     if pdc is not None:
         px_str, p_name, ts = pdc
         anchor_points.append((int(Decimal(px_str) * SCALE), "close", p_name, ts, "pdc"))
-    cur_ext = extremes(s, current, s["asof"])
+    cur_ext = metrics["current"]
     if cur_ext is not None:
         for side_key, tag in (("high", "session_high"), ("low", "session_low")):
             px_str, p_name, ts = cur_ext[side_key]

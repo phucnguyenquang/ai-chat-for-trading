@@ -96,12 +96,15 @@ def normalize_quote(
         "ask": fmt(ask_d, digits),
         "spread": fmt(spread_d, digits),
     }
+    out["freshness"] = "unknown"
     if "timestamp" in quote and quote["timestamp"] is not None:
         ts = quote["timestamp"]
         require(type(ts) is int and ts > 0, "invalid quote timestamp", code="INVALID_QUOTE")
         age = asof - ts
         out["timestamp"] = ts
         out["age_ms"] = age
+        out["freshness"] = ("future" if age < 0 else "closed" if not market_open
+                            else "stale" if age > stale_after_ms else "fresh")
         if market_open and age > stale_after_ms:
             out["stale"] = True
     return out
@@ -206,6 +209,7 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
         out["max_spread"] = fmt(max_sp, digits)
         if quote_summary is not None:
             out["spread_ok"] = price(quote_summary["spread"]) <= max_sp
+            out["quote_ok"] = out["spread_ok"] and quote_summary.get("freshness") == "fresh"
 
     return out
 

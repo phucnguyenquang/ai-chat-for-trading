@@ -217,6 +217,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                     p: {"type": ["string", "array"]} for p in PERIOD
                 },
             },
+            "symbol_id": {"type": "integer"},
             "quote_file": {"type": "string"},
             "quote": {"type": "object"},
             "rules": {"type": "array"},

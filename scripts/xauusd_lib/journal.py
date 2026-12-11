@@ -10,23 +10,27 @@ from .pricing import fmt, parse_costs, price, risk
 from .rules import events
 
 
-def _entry_fills_on_bar(
+def _fill_price(
     r: dict[str, Any],
     sign: int,
     ez_low_i: int,
     ez_high_i: int,
     spread_i: int,
     entry_mode: str | None,
-) -> bool:
-    # Broker trendbars are Bid prices; Long entries execute on Ask (Bid + spread), Short entries on Bid.
-    bar_low = int(r["low"]) + (spread_i if sign == 1 else 0)
-    bar_high = int(r["high"]) + (spread_i if sign == 1 else 0)
+) -> int | None:
+    offset = spread_i if sign == 1 else 0
+    low, high, opening = (int(r[k]) + offset for k in ("low", "high", "open"))
     if entry_mode == "limit":
-        return bool((bar_low <= ez_high_i) if sign == 1 else (bar_high >= ez_low_i))
+        if sign == 1:
+            return min(opening, ez_high_i) if low <= ez_high_i else None
+        return max(opening, ez_low_i) if high >= ez_low_i else None
     if entry_mode == "stop":
-        return bool((bar_high >= ez_low_i) if sign == 1 else (bar_low <= ez_high_i))
-    # Default zone/price touch: tradable range intersects [ez_low_i, ez_high_i].
-    return bool(bar_low <= ez_high_i and bar_high >= ez_low_i)
+        if sign == 1:
+            return max(opening, ez_low_i) if high >= ez_low_i else None
+        return min(opening, ez_high_i) if low <= ez_high_i else None
+    if low <= ez_high_i and high >= ez_low_i:
+        return min(max(opening, ez_low_i), ez_high_i)
+    return None
 
 
 def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
@@ -68,7 +72,7 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
             entry_i = int(entry_dec * SCALE)
             stop_i = int(stop_dec * SCALE)
             targets_i = [int(t * SCALE) for t in targets_dec]
-            loss_i = sign * (entry_i - stop_i)
+            reference_entry = entry_dec
 
             if plan.get("entry_zone") is not None:
                 ez_low_i = int(price(plan["entry_zone"][0]) * SCALE)
@@ -84,9 +88,8 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                 else Decimal(0)
             )
             spread_i = int(spread_dec * SCALE)
-            total_cost_dec = parse_costs(costs_obj, digits) if costs_obj is not None else Decimal(0)
-            loss_dec = sign * (entry_dec - stop_dec)
-            net_loss_dec = loss_dec + total_cost_dec
+            # Execution prices already include the modeled spread.
+            extra_cost = parse_costs(costs_obj, digits) - spread_dec if costs_obj is not None else Decimal(0)
 
             has_explicit_weights = plan.get("weights") is not None
             weights: list[Decimal]
@@ -100,6 +103,12 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
 
             post_bars = [r for r in m5_bars if r["timestamp"] >= trig_time]
             filled = entry_mode == "trigger_close"
+            if filled:
+                trigger_period = next(e[2] for e in ev if e[0] == "triggered")
+                trigger_bar = next(r for r in s["bars"][trigger_period]
+                                   if r["timestamp"] + PERIOD[trigger_period] == trig_time)
+                entry_i = trigger_bar["close"] + (spread_i if sign == 1 else 0)
+            exit_time = None
             filled_at: int | None = trig_time if filled else None
             cancelled_unfilled = False
 
@@ -118,16 +127,27 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
             remaining_weight = Decimal(1)
             bars_after_fill = 0
 
+            if filled and (sign * (entry_i - stop_i) <= 0 or sign * (targets_i[0] - entry_i) <= 0):
+                filled = False
+                filled_at = None
+                cancelled_unfilled = True
+                outcome = "unfilled_invalidated"
             for r in post_bars:
+                if cancelled_unfilled:
+                    break
                 bar_close = r["timestamp"] + PERIOD["M_5"]
 
+                intrabar_fill = False
                 if not filled:
                     # If structural invalidation already closed prior to this bar while unfilled, cancel order.
                     if post_inv_time is not None and r["timestamp"] >= post_inv_time:
                         cancelled_unfilled = True
                         outcome = "unfilled_invalidated"
                         break
-                    if _entry_fills_on_bar(r, sign, ez_low_i, ez_high_i, spread_i, entry_mode):
+                    fill = _fill_price(r, sign, ez_low_i, ez_high_i, spread_i, entry_mode)
+                    if fill is not None:
+                        entry_i = fill
+                        intrabar_fill = fill != r["open"] + (spread_i if sign == 1 else 0)
                         filled = True
                         filled_at = bar_close
                         outcome = "open"
@@ -138,6 +158,13 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                             break
                         continue
 
+                entry_dec = Decimal(entry_i) / SCALE
+                if sign * (entry_i - stop_i) <= 0 or sign * (targets_i[0] - entry_i) <= 0:
+                    filled = False
+                    filled_at = None
+                    outcome = "unfilled_invalidated"
+                    cancelled_unfilled = True
+                    break
                 bars_after_fill += 1
                 # Exits: Long exits on Bid; Short exits on Ask (Bid + spread).
                 exit_high = r["high"] if sign == 1 else (r["high"] + spread_i)
@@ -148,9 +175,6 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                 mfe_i = max(mfe_i, sign * (fav - entry_i))
                 mae_i = max(mae_i, sign * (entry_i - adv))
 
-                if terminal:
-                    continue
-
                 hit_stop = (exit_low <= current_stop_i) if sign == 1 else (exit_high >= current_stop_i)
                 new_tps = [
                     idx + 1
@@ -159,7 +183,15 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                     and ((exit_high >= t_i) if sign == 1 else (exit_low <= t_i))
                 ]
 
-                if hit_stop and new_tps:
+                # An extreme on the approach side can precede a mid-bar fill.
+                opening_exit = r["open"] + (spread_i if sign == -1 else 0)
+                closing_exit = r["close"] + (spread_i if sign == -1 else 0)
+                fill_exit = entry_i - sign * spread_i
+                uncertain_tp = any(sign * (opening_exit - fill_exit) > 0
+                                   and sign * (closing_exit - targets_i[n - 1]) < 0 for n in new_tps)
+                uncertain_stop = (hit_stop and sign * (opening_exit - fill_exit) < 0
+                                  and sign * (closing_exit - current_stop_i) > 0)
+                if (hit_stop and new_tps) or (intrabar_fill and (uncertain_tp or uncertain_stop)):
                     outcome = "ambiguous_bar"
                     if first_hit_time is None:
                         first_hit_time = bar_close
@@ -193,6 +225,14 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                         current_stop_i = entry_i
                         breakeven_active = True
 
+                if terminal:
+                    exit_time = bar_close
+                    break
+
+            entry_dec = Decimal(entry_i) / SCALE if filled else reference_entry
+            loss_dec = sign * (entry_dec - stop_dec)
+            loss_i = int(loss_dec * SCALE)
+            net_loss_dec = loss_dec + extra_cost
             plan_risk_out = risk(plan, digits)
             entry.update(
                 {
@@ -200,6 +240,11 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                     "triggered_at": trig_time,
                     "fill_status": "filled" if filled else "unfilled",
                     "filled_at": filled_at,
+                    "reference_entry": fmt(reference_entry, digits),
+                    "execution_price": fmt(entry_dec, digits) if filled else None,
+                    "terminal": terminal,
+                    "exit_time": exit_time if outcome != "ambiguous_bar" else None,
+                    "remaining_weight": str(remaining_weight) if filled and outcome != "ambiguous_bar" else None,
                     "execution_basis": "bid_ask_spread" if spread_i > 0 else "bar_ohlc",
                     "bars_evaluated": len(post_bars),
                     "bars_in_trade": bars_after_fill,
@@ -231,7 +276,7 @@ def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
                 realized_gross_r = realized_gross_gain / loss_dec
                 entry["realized_gross_R"] = fmt(realized_gross_r, 2)
                 if costs_obj is not None:
-                    realized_net_r = (realized_gross_gain - total_cost_dec) / net_loss_dec
+                    realized_net_r = (realized_gross_gain - extra_cost) / net_loss_dec
                     entry["realized_net_R"] = fmt(realized_net_r, 2)
 
         results.append(entry)

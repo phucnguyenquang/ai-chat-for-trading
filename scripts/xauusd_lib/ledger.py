@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
+from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from .constants import PERIOD
 from .indicators import hourly_ema20
 from .journal import grade_journal
 from .pricing import fmt
@@ -70,7 +73,7 @@ def record_snapshot_to_ledger(
     ledger_path: Path = DEFAULT_LEDGER,
 ) -> dict[str, Any]:
     graded = grade_journal(snapshot)
-    ema_info = hourly_ema20(snapshot)
+
     _, current_open, next_open = snapshot["session"]
     session_close = next_open
     for a, b in snapshot["breaks"]:
@@ -79,6 +82,15 @@ def record_snapshot_to_ledger(
             break
 
     rules_by_id = {r["id"]: r for r in snapshot["rules"]}
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite supplies a crash-released, cross-process lock for the JSONL transaction.
+    with closing(sqlite3.connect(str(ledger_path) + ".lock", timeout=30)) as lock:
+        lock.execute("BEGIN IMMEDIATE")
+        return _upsert(snapshot, graded, current_open, session_close, rules_by_id, ledger_path)
+
+
+def _upsert(snapshot: dict[str, Any], graded: dict[str, Any], current_open: int,
+            session_close: int, rules_by_id: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
     existing = _load_ledger(ledger_path)
     by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {
         (r["feed"], r["symbol"], r["session_open"], r["id"]): r for r in existing
@@ -90,6 +102,8 @@ def record_snapshot_to_ledger(
         ref_ts = item.get("triggered_at") or rule["after"]
         kz = classify_killzone(ref_ts, current_open, session_close) or "unknown"
         direction = item.get("direction") or rule.get("plan", {}).get("direction")
+        completed = [r for r in snapshot["bars"]["H_1"] if r["timestamp"] + PERIOD["H_1"] <= ref_ts]
+        ema_info = hourly_ema20({"digits": snapshot["digits"], "bars": {"H_1": completed}})
         record: dict[str, Any] = {
             "feed": snapshot["feed"],
             "symbol": snapshot["symbol"],
@@ -100,6 +114,8 @@ def record_snapshot_to_ledger(
             **item,
         }
         key = (record["feed"], record["symbol"], record["session_open"], record["id"])
+        if key in by_key and by_key[key]["asof"] > record["asof"]:
+            continue
         by_key[key] = record
         upserted += 1
 
@@ -115,17 +131,8 @@ def record_snapshot_to_ledger(
 def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     triggered = [r for r in items if r.get("status") == "triggered"]
     filled = [r for r in triggered if r.get("fill_status") == "filled"]
-    resolved = [
-        r
-        for r in filled
-        if r.get("outcome", "").startswith("tp") or r.get("outcome") == "stop"
-    ]
-    wins = [
-        r
-        for r in resolved
-        if r.get("outcome", "").startswith("tp")
-        and Decimal(r.get("realized_gross_R", "1")) > 0
-    ]
+    resolved = [r for r in filled if r.get("terminal", True) and "realized_gross_R" in r]
+    wins = [r for r in resolved if Decimal(r["realized_gross_R"]) > 0]
     gross_rs = [
         Decimal(r["realized_gross_R"])
         for r in resolved
@@ -143,6 +150,17 @@ def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
         "resolved": len(resolved),
         "wins": len(wins),
     }
+    for name, values in (("gross_R", gross_rs), ("net_R", net_rs)):
+        out[name + "_samples"] = len(values)
+    for field in ("mfe_R", "mae_R"):
+        excursions = [Decimal(r[field]) for r in filled if field in r]
+        out[field + "_samples"] = len(excursions)
+        if excursions:
+            out["avg_" + field] = fmt(sum(excursions, Decimal(0)) / len(excursions), 2)
+    if items:
+        out["trigger_rate"] = fmt(Decimal(len(triggered)) / len(items), 2)
+    if triggered:
+        out["fill_rate"] = fmt(Decimal(len(filled)) / len(triggered), 2)
     if resolved:
         out["win_rate"] = fmt(Decimal(len(wins)) / Decimal(len(resolved)), 2)
     if gross_rs:
@@ -160,9 +178,6 @@ def summarize_ledger(ledger_path: Path = DEFAULT_LEDGER) -> dict[str, Any]:
     records = _load_ledger(ledger_path)
     overall = _bucket_summary(records)
     filled = [r for r in records if r.get("fill_status") == "filled"]
-    mfe_vals = [Decimal(r["mfe_R"]) for r in filled if "mfe_R" in r]
-    mae_vals = [Decimal(r["mae_R"]) for r in filled if "mae_R" in r]
-
     status_counts: dict[str, int] = {}
     for r in records:
         st = r.get("status", "unknown")
@@ -191,14 +206,6 @@ def summarize_ledger(ledger_path: Path = DEFAULT_LEDGER) -> dict[str, Any]:
         "ambiguous": sum(1 for r in filled if r.get("outcome") == "ambiguous_bar"),
         "unfilled": sum(1 for r in records if r.get("fill_status") == "unfilled"),
     }
-    if overall["triggered"] > 0:
-        summary_out["fill_rate"] = fmt(
-            Decimal(overall["filled"]) / Decimal(overall["triggered"]), 2
-        )
-    if mfe_vals:
-        summary_out["avg_mfe_R"] = fmt(sum(mfe_vals) / Decimal(len(mfe_vals)), 2)
-    if mae_vals:
-        summary_out["avg_mae_R"] = fmt(sum(mae_vals) / Decimal(len(mae_vals)), 2)
     if by_direction:
         summary_out["by_direction"] = by_direction
     if by_killzone:

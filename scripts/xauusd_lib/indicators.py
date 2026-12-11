@@ -32,9 +32,17 @@ def trading(req: dict[str, Any], t: int, step: int) -> bool:
     return True
 
 
-def extremes(s: dict[str, Any], start: int, end: int) -> dict[str, list[Any]] | None:
+BarIndex = dict[str, dict[int, dict[str, Any]]]
+
+
+def bar_index(s: dict[str, Any]) -> BarIndex:
+    return {p: {r["timestamp"]: r for r in rows} for p, rows in s["bars"].items()}
+
+
+def extremes(s: dict[str, Any], start: int, end: int, index: BarIndex | None = None) -> dict[str, list[Any]] | None:
     """Tile [start, end) in disjoint complete bars, preferring the finest available."""
-    index = {p: {r["timestamp"]: r for r in rows} for p, rows in s["bars"].items()}
+    if index is None:
+        index = bar_index(s)
     found: list[tuple[str, dict[str, Any]]] = []
     t = start
     while t + PERIOD["M_5"] <= end:
@@ -309,7 +317,7 @@ def time_price_profile(s: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def killzone_context(s: dict[str, Any]) -> dict[str, Any] | None:
+def killzone_context(s: dict[str, Any], index: BarIndex | None = None) -> dict[str, Any] | None:
     """Compute completed Asia/London/NY killzone extremes and NY-anchored VWAP when applicable."""
     _, current_open, next_open = s["session"]
     # Determine actual current session close (before break to next_open if a break precedes next_open).
@@ -329,7 +337,7 @@ def killzone_context(s: dict[str, Any]) -> dict[str, Any] | None:
         if open_now and kz_start <= asof < kz_end:
             active = name
         if asof >= kz_start + PERIOD["M_5"]:
-            ext = extremes(s, kz_start, min(kz_end, asof))
+            ext = extremes(s, kz_start, min(kz_end, asof), index)
             if ext is not None:
                 ranges[name] = {
                     "high": ext["high"][0],
@@ -351,7 +359,7 @@ def killzone_context(s: dict[str, Any]) -> dict[str, Any] | None:
     return out
 
 
-def summary(s: dict[str, Any]) -> dict[str, Any]:
+def summary(s: dict[str, Any], index: BarIndex | None = None) -> dict[str, Any]:
     rows = s["bars"]["M_15"][-15:]
     require(
         len(rows) == 15,
@@ -368,12 +376,14 @@ def summary(s: dict[str, Any]) -> dict[str, Any]:
         for a, b in pairwise(rows)
     ]
     prior, current, _ = s["session"]
-    prior_ext = extremes(s, prior, current)
+    if index is None:
+        index = bar_index(s)
+    prior_ext = extremes(s, prior, current, index)
     pdc = prior_session_close(s)
     if prior_ext is not None and pdc is not None:
         prior_ext = {**prior_ext, "close": pdc}
     return {
         "prior": prior_ext,
-        "current": extremes(s, current, s["asof"]),
+        "current": extremes(s, current, s["asof"], index),
         "M15_TR14_mean": fmt(Decimal(sum(tr)) / (14 * SCALE), s["digits"]),
     }

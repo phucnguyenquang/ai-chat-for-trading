@@ -8,6 +8,8 @@ from typing import Any
 from .constants import FIELDS, PERIOD, PRICE_FORMATS, SCALE
 from .errors import HelperError, require
 from .indicators import (
+    BarIndex,
+    bar_index,
     hourly_ema20,
     is_market_open,
     killzone_context,
@@ -167,7 +169,7 @@ def fetch_from(old: dict[str, Any], fast: bool = False) -> dict[str, int]:
     m15_start = min(prior, old["bars"]["M_15"][-15]["timestamp"])
     history = old.get("comparison_sessions", [])
     if history and not fast:
-        m15_start = min(m15_start, history[0][0])
+        m15_start = old["since"]["M_15"]
     return {
         "H_1": old["since"]["H_1"],
         "M_15": max(old["since"]["M_15"], m15_start // m15 * m15),
@@ -324,7 +326,7 @@ def evidence_row(row: dict[str, Any], digits: int) -> list[Any]:
     return [row["timestamp"], *[fmt(Decimal(row[k]) / SCALE, digits) for k in FIELDS]]
 
 
-def _build_context(s: dict[str, Any], tr14_mean: str) -> dict[str, Any]:
+def _build_context(s: dict[str, Any], tr14_mean: str, index: BarIndex) -> dict[str, Any]:
     ctx: dict[str, Any] = {
         "H1_EMA20": hourly_ema20(s),
         "session_M5_tick_weighted_VWAP_estimate": session_vwap(s),
@@ -332,7 +334,7 @@ def _build_context(s: dict[str, Any], tr14_mean: str) -> dict[str, Any]:
         "M15_TR14_regime": volatility_regime(s, tr14_mean),
         "prior_M5_time_price_profile": time_price_profile(s),
     }
-    kz = killzone_context(s)
+    kz = killzone_context(s, index)
     if kz is not None:
         ctx["killzones"] = kz
     return ctx
@@ -371,7 +373,8 @@ def review(
         else None
     )
     s, revisions = reconcile(req, old, fast=fast)
-    metrics = summary(s)
+    index = bar_index(s)
+    metrics = summary(s, index)
     tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
     if s.get("provisional"):
         tick["provisional"] = True
@@ -379,9 +382,9 @@ def review(
         tick["market_open"] = False
     if quote_summary is not None:
         tick["quote"] = quote_summary
-    tick["context"] = _build_context(s, metrics["M15_TR14_mean"])
+    tick["context"] = _build_context(s, metrics["M15_TR14_mean"], index)
     states = {r["id"]: events(s, r) for r in s["rules"]}
-    zone_info = detect_zones(s, metrics["M15_TR14_mean"])
+    zone_info = detect_zones(s, metrics=metrics)
     if old is None:
         tick.update(metrics)
         tick["zone_tolerance"] = zone_info["tolerance"]
@@ -411,7 +414,7 @@ def review(
         }
         before = summary(old)
         tick.update({k: v for k, v in metrics.items() if before[k] != v})
-        old_zones = detect_zones(old, before["M15_TR14_mean"])
+        old_zones = detect_zones(old, metrics=before)
         if zone_info != old_zones:
             tick["zone_tolerance"] = zone_info["tolerance"]
             tick["zones"] = zone_info["zones"]
@@ -434,6 +437,8 @@ def review(
             }
             if spread_checks:
                 tick["spread_ok"] = spread_checks
+                tick["quote_ok"] = {key: ok and quote_summary.get("freshness") == "fresh"
+                                    for key, ok in spread_checks.items()}
     return tick, s
 
 
@@ -496,7 +501,14 @@ def register_rules(
     # Snapshots store canonical ctrader_int bars internally even when original feed was decimal.
     validate_view = {**new_state, "price_format": "ctrader_int"}
     if incoming_blackouts is not None:
-        new_state["blackout_windows"] = validate_blackouts(incoming_blackouts)
+        requested = validate_blackouts(incoming_blackouts)
+        existing = snapshot.get("blackout_windows", [])
+        # Lookup uses first match, so retain historical ordering for overlapping windows.
+        past = [w if w in requested else {**w, "end": min(w["end"], asof)}
+                for w in existing if w in requested or w["start"] <= asof]
+        future = [{**w, "start": max(w["start"], asof + 1)} for w in requested
+                  if w not in existing and w["end"] > asof]
+        new_state["blackout_windows"] = past + future
         validate_view["blackout_windows"] = new_state["blackout_windows"]
 
     validate(validate_view)

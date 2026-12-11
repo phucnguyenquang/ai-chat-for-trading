@@ -16,12 +16,14 @@ Start with `check`, then use `update` in the same conversation and `journal` at 
 
 ## What the candle helper adds
 
-The typed Python engine ([scripts/xauusd.py](file:///Users/phucnguyen/Documents/Projects/AI Chat for Trading/scripts/xauusd.py) backed by `scripts/xauusd_lib/`) provides:
+The typed Python engine ([scripts/xauusd.py](scripts/xauusd.py) backed by `scripts/xauusd_lib/`) provides:
 
 - **Context, Killzones & Closed-Market Detection**: `H1 EMA(20)` trend & slope, session `M5` tick-weighted VWAP plus **NY-anchored `M5` VWAP**, **Asia / London / NY killzone ranges**, `rollover_risk` & `market_open` flags, `M15` relative tick volume, **20-session time-of-day `M15_TR14_regime`** (`compressed` / `normal` / `expanded`), prior-session close (`PDC`), and a prior-session `M5` time-price profile (`$1.00` default or `"auto"` volatility-scaled buckets).
 - **Symmetric HTF-Weighted Zones & Plan Warnings**: Complete-linkage pivot clustering (`zones`) scaled to `M15` volatility across full `H1` + two-session `M15`/`M5`, promoting isolated or clustered `PDH`/`PDL`/`PDC` and current-session extremes, scored by timeframe weight (`role`, `state`, `score`, `anchors`), plus automatic `plan_warnings.intervening_zones` when an opposing zone blocks `TP1`.
 - **Two-Pass Rule Registration, Expressive Predicates & Macro Gates**: `register` attaches setup rules and `blackout_windows` to a verified snapshot with code-enforced anti-backdating (`after >= asof`); rules support `all`/`any`, `within_bars` + `allow_same_bar`, candle anatomy (`upper_wick_ratio`, `lower_wick_ratio`, `body_ratio`, `body`, `range`), `prev_*` fields, stage-specific invalidation, `expires_at`, live `quote` staleness/`max_spread` checks, and `blocked_by_news` events.
-- **Fast Windowing, Direct Feed Ingest & Bid/Ask Journal/Ledger**: `ingest` normalizes cTrader delta trendbars, integer/decimal OHLC dicts, `[ts,O,H,L,C,V]` arrays, and spot quotes (catching per-symbol `QUOTE_ERROR`) directly to disk without leaking raw candles to LLM context; `window --fast` cuts `M15` update fetches by >90%; `journal` and `ledger` track actual fills, Bid/Ask spread exits, partial-TP `weights`, `breakeven_after_tp`, and longitudinal expectancy.
+- **Fast Windowing, Direct Feed Ingest & Bid/Ask Journal/Ledger**: `ingest` normalizes cTrader delta trendbars, integer/decimal OHLC dicts, `[ts,O,H,L,C,V]` arrays, and spot quotes (catching per-symbol `QUOTE_ERROR`) directly to disk without leaking raw candles to LLM context; `window --fast` cuts `M15` update fetches by >90%; `journal` and `ledger` model fills from completed candles, Bid/Ask spread exits, partial-TP `weights`, `breakeven_after_tp`, and longitudinal expectancy.
+
+Journal results distinguish planned entry from modeled execution. Statistics count a win only when the trade has a known realized result. Each expectancy includes its sample count. A fresh, symbol-matched quote within the plan spread limit is required for an actionable broker review.
 
 ## Running the project
 

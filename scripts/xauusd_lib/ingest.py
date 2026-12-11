@@ -113,28 +113,36 @@ def _normalize_raw_bar(raw: Any, price_format: str) -> dict[str, Any]:
     return bar
 
 
-def _extract_quote_dict(payload: Any) -> dict[str, Any]:
+def _extract_quote_dict(payload: Any, symbol: str, symbol_id: Any = None) -> dict[str, Any]:
     if isinstance(payload, dict):
-        if payload.get("errorCode") or payload.get("error"):
-            err_msg = payload.get("error") or payload.get("description") or payload.get("errorCode")
-            require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
+        error = payload.get("error") or payload.get("errorCode")
+        require(not error, f"broker quote error: {error}", code="QUOTE_ERROR")
         if "bid" in payload and "ask" in payload:
+            name = payload.get("symbolName", payload.get("symbol"))
+            require(name is None or name == symbol, "quote symbol mismatch", code="QUOTE_ERROR")
+            require(symbol_id is None or payload.get("symbolId", symbol_id) == symbol_id,
+                    "quote symbol ID mismatch", code="QUOTE_ERROR")
             return payload
-        for key in ("quote", "spot", "data", "result"):
+        for key in ("prices", "quote", "spot", "data", "result"):
             inner = payload.get(key)
             if isinstance(inner, dict):
-                if inner.get("errorCode") or inner.get("error"):
-                    err_msg = inner.get("error") or inner.get("description") or inner.get("errorCode")
-                    require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
-                if "bid" in inner and "ask" in inner:
-                    return inner
-            if isinstance(inner, list) and inner and isinstance(inner[0], dict):
-                first = inner[0]
-                if first.get("errorCode") or first.get("error"):
-                    err_msg = first.get("error") or first.get("description") or first.get("errorCode")
-                    require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
-                if "bid" in first and "ask" in first:
-                    return first
+                return _extract_quote_dict(inner, symbol, symbol_id)
+            if isinstance(inner, list):
+                candidates = []
+                for row in inner:
+                    if not isinstance(row, dict):
+                        continue
+                    name = row.get("symbolName", row.get("symbol"))
+                    ident = row.get("symbolId")
+                    if name is not None and name != symbol:
+                        continue
+                    if ident is not None and symbol_id is not None and ident != symbol_id:
+                        continue
+                    if (name == symbol or (symbol_id is not None and ident == symbol_id)
+                            or (key != "prices" and len(inner) == 1 and name is None and ident is None)):
+                        candidates.append(row)
+                require(len(candidates) == 1, "expected one quote for verified symbol", code="QUOTE_ERROR")
+                return _extract_quote_dict(candidates[0], symbol, symbol_id)
     require(False, "unrecognized quote payload shape", code="QUOTE_ERROR")
     return {}
 
@@ -258,12 +266,12 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
     quote_summary: dict[str, Any] | None = None
     raw_quote = cfg.get("quote")
     if raw_quote is None and cfg.get("quote_file"):
-        q_payload = json.loads(
+        raw_quote = json.loads(
             _resolve_path(cfg["quote_file"], base_dir).read_text(encoding="utf-8")
         )
-        raw_quote = _extract_quote_dict(q_payload)
     open_now = not any(a <= asof_ms < b for a, b in breaks)
     if raw_quote is not None:
+        raw_quote = _extract_quote_dict(raw_quote, symbol, cfg.get("symbol_id"))
         req_out["quote"] = raw_quote
         quote_summary = normalize_quote(
             raw_quote, digits, price_format, asof_ms, market_open=open_now

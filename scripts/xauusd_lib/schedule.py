@@ -158,6 +158,20 @@ def build_schedule(req: dict[str, Any]) -> dict[str, Any]:
     h1_start = min(prior_open, sessions[max(0, current_idx - 3)][1])
     h1_start = h1_start // PERIOD["H_1"] * PERIOD["H_1"]
     m15_start = min(prior_open, earliest_open) // PERIOD["M_15"] * PERIOD["M_15"]
+    if comparison:
+        # Walk verified trading intervals so weekends and holidays cost no warm-up bars.
+        remaining = 14
+        for _, start, end, _ in reversed(sessions):
+            if end > earliest_open:
+                continue
+            step = PERIOD["M_15"]
+            aligned_end = end // step * step
+            count = min(remaining, (aligned_end - ((start + step - 1) // step * step)) // step)
+            if count > 0:
+                m15_start = min(m15_start, aligned_end - count * step)
+                remaining -= count
+            if not remaining:
+                break
     m5_start = prior_open
     cover_from = min(h1_start, m15_start, m5_start)
 

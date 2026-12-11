@@ -37,3 +37,7 @@ The [benchmark](../tests/benchmark_tokens.py) counts tokens with `o200k_base` ov
 | 09:51–09:53 | 10,525 | 130 | 10,525 | 1,513 | 255 |
 
 The ~1,510-token `check` output includes context (`H1_EMA20`, session VWAP, relative volume, `M15_TR14_regime`, time-price profile, and `killzones`), session extremes (with `PDC`), coverage, recent bars, rule events/plans, and up to 10 scored structural `zones` with `role` and `state`. On active structural intervals (`08:15–08:46`), `update` automatically includes the updated `zones` table (`951` tokens); on quiet follow-ups (`09:51–09:53`) where `zones` are unchanged, `update` omits `zones` and emits only `255` tokens while `window --fast` cuts 20-session `M15` network fetches by >90%.
+
+## Audit regression coverage
+
+The 35-test suite includes six audit regressions in [test_audit.py](../tests/test_audit.py). They exercise modeled trigger-close pricing, 64 seeded post-exit candle mutations, partial positions, ambiguous fill-bar targets, prospective calendar changes, per-symbol quote selection and timestamp checks, overlapping ledger writers, stale writes, trigger-time H1 attribution, and the first M15 comparison slot from the generated schedule. Full and fast replay parity remains covered by the existing randomized update chains. The two benchmark fixture intervals reproduce the token counts above after sharing candle indexes and session extremes within a review.
