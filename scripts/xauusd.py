@@ -9,6 +9,7 @@ import tempfile
 from decimal import ROUND_HALF_UP, Decimal
 from itertools import pairwise
 from pathlib import Path
+from statistics import median
 
 PERIOD = {"H_1": 3600000, "M_15": 900000, "M_5": 300000}
 FIELDS = ("open", "high", "low", "close")
@@ -35,8 +36,13 @@ def risk(plan, digits):
     entry, stop = map(price, (plan["entry"], plan["stop"]))
     sign = {"long": 1, "short": -1}[plan["direction"]]
     loss = sign * (entry - stop)
+    require(
+        isinstance(plan["targets"], list) and plan["targets"],
+        "targets must be a nonempty list",
+    )
     targets = list(map(price, plan["targets"]))
-    require(loss > 0 and targets, "invalid protective stop or empty targets")
+    require(all(v > 0 for v in [entry, stop, *targets]), "plan prices must be positive")
+    require(loss > 0, "invalid protective stop")
     gains = [sign * (t - entry) for t in targets]
     require(all(g > 0 for g in gains), "target on wrong side of entry")
     for x in [entry, stop, *targets]:
@@ -63,6 +69,19 @@ def validate(req):
         require(start % PERIOD[p] == 0 and start < req["asof"], "invalid history start")
     for a, b in req["breaks"]:
         require(a < b and a % PERIOD["M_5"] == b % PERIOD["M_5"] == 0, "invalid break")
+    history = req.get("comparison_sessions", [])
+    require(
+        isinstance(history, list) and len(history) <= 20, "invalid comparison sessions"
+    )
+    previous_end = None
+    for a, b in history:
+        require(
+            all(type(t) is int and t % PERIOD["M_5"] == 0 for t in (a, b))
+            and a < b <= current
+            and (previous_end is None or previous_end <= a),
+            "invalid comparison session bounds",
+        )
+        previous_end = b
     ids = set()
     for rule in req["rules"]:
         require(rule["id"] and rule["id"] not in ids, "duplicate or empty setup id")
@@ -92,14 +111,20 @@ def trading(req, t, step):
 
 
 def fetch_from(old):
-    """Inclusive bar opens. Re-read every candle that can change a tracked setup."""
-    starts = {}
-    for p, step in PERIOD.items():
-        starts[p] = old["bars"][p][-1]["timestamp"]
-        for rule in old["rules"]:
-            if any(c["period"] == p for c in [*rule["steps"], rule["invalid"]]):
-                starts[p] = min(starts[p], rule["after"] // step * step)
-    return starts
+    """Inclusive opens covering every candle used by the published review."""
+    prior = old["session"][0]
+    m15 = PERIOD["M_15"]
+    # Both sessions include every eligible setup. TR also needs the close
+    # preceding its 14 ranges, which can fall before the prior session.
+    m15_start = min(prior, old["bars"]["M_15"][-15]["timestamp"])
+    history = old.get("comparison_sessions", [])
+    if history:
+        m15_start = min(m15_start, history[0][0])
+    return {
+        "H_1": old["since"]["H_1"],
+        "M_15": max(old["since"]["M_15"], m15_start // m15 * m15),
+        "M_5": max(old["since"]["M_5"], prior),
+    }
 
 
 def reconcile(req, old=None):
@@ -118,6 +143,10 @@ def reconcile(req, old=None):
         ):
             require(req[k] == old[k], f"{k} changed: rebuild")
         require(req["asof"] >= old["asof"], "older update: rebuild")
+        require(
+            req.get("comparison_sessions", []) == old.get("comparison_sessions", []),
+            "comparison sessions changed: rebuild",
+        )
         starts = fetch_from(old)
     bars = {}
     changed = {}
@@ -139,6 +168,10 @@ def reconcile(req, old=None):
             o, h, l, c = prices
             require(l <= min(o, c) <= max(o, c) <= h, "invalid OHLC")
             clean = {k: r[k] for k in ("timestamp", *FIELDS)}
+            if p in ("M_15", "M_5") and r.get("volume") is not None:
+                volume = r["volume"]
+                require(type(volume) is int and volume >= 0, f"invalid {p} tick volume")
+                clean["volume"] = volume
             require(t not in incoming or incoming[t] == clean, "conflicting duplicate")
             incoming[t] = clean
         expected = {
@@ -227,6 +260,131 @@ def extremes(s, start, end):
     return result
 
 
+def relative_volume(s):
+    row = s["bars"]["M_15"][-1]
+    start = row["timestamp"]
+    current = s["session"][1]
+    if start < current:
+        return {"unavailable": "no completed current-session M15 bar"}
+    step = PERIOD["M_15"]
+    result = {"close_time": start + step}
+    history = s.get("comparison_sessions", [])
+    volumes = {r["timestamp"]: r.get("volume") for r in s["bars"]["M_15"]}
+    samples = []
+    for a, b in history:
+        slot = a + start - current
+        if slot + step <= b and volumes.get(slot) is not None:
+            samples.append(Decimal(volumes[slot]))
+    result.update(tick_count=row.get("volume"), samples=len(samples))
+    if row.get("volume") is None or len(samples) != 20:
+        return {
+            **result,
+            "unavailable": "need current count and 20 matching session slots",
+        }
+    typical = median(samples)
+    if not typical:
+        return {**result, "unavailable": "zero comparison median"}
+    return {**result, "median": str(typical), "ratio": fmt(row["volume"] / typical, 2)}
+
+
+def hourly_ema20(s):
+    rows = s["bars"]["H_1"]
+    if len(rows) < 20:
+        return {"unavailable": "need 20 completed H1 closes"}
+    ema = Decimal(sum(r["close"] for r in rows[:20])) / 20
+    previous = None
+    for row in rows[20:]:
+        previous = ema
+        ema += (row["close"] - ema) * 2 / 21
+    close = rows[-1]["close"]
+    return {
+        "close_time": rows[-1]["timestamp"] + PERIOD["H_1"],
+        "value": fmt(ema / SCALE, s["digits"]),
+        "close_position": "above" if close > ema else "below" if close < ema else "at",
+        "slope": None
+        if previous is None
+        else "rising"
+        if ema > previous
+        else "falling"
+        if ema < previous
+        else "flat",
+    }
+
+
+def missing_m5_prefix(s, start, end):
+    # Reconcile already verified every scheduled bar from since onward.
+    step = PERIOD["M_5"]
+    return any(
+        trading(s, t, step) for t in range(start, min(end, s["since"]["M_5"]), step)
+    )
+
+
+def session_vwap(s):
+    start = s["session"][1]
+    if missing_m5_prefix(s, start, s["asof"]):
+        return {"unavailable": "request M5 from current session start"}
+    rows = [r for r in s["bars"]["M_5"] if r["timestamp"] >= start]
+    if not rows:
+        return {"unavailable": "no completed current-session M5 bar"}
+    weighted_sum = total = 0
+    for row in rows:
+        volume = row.get("volume")
+        if volume is None:
+            return {
+                "unavailable": "missing session M5 tick count",
+                "open_time": row["timestamp"],
+            }
+        weighted_sum += volume * (row["high"] + row["low"] + row["close"])
+        total += volume
+    if not total:
+        return {"unavailable": "zero session M5 tick count"}
+    return {
+        "value": fmt(Decimal(weighted_sum) / (3 * total * SCALE), s["digits"]),
+        "tick_count": total,
+        "close_time": rows[-1]["timestamp"] + PERIOD["M_5"],
+    }
+
+
+def time_price_profile(s):
+    prior, current, _ = s["session"]
+    if missing_m5_prefix(s, prior, current):
+        return {"unavailable": "request M5 from prior session start"}
+    counts = {}
+    bars = 0
+    for row in s["bars"]["M_5"]:
+        if prior <= row["timestamp"] < current:
+            bars += 1
+            for band in range(row["low"] // SCALE, row["high"] // SCALE + 1):
+                counts[band] = counts.get(band, 0) + 1
+    if not counts:
+        return {"unavailable": "no prior-session M5 trading bars"}
+    poc = max(sorted(counts), key=counts.get)
+    low = high = poc
+    included = counts[poc]
+    total = sum(counts.values())
+    bottom, top = min(counts), max(counts)
+    while 10 * included < 7 * total:
+        below = counts.get(low - 1, 0) if low > bottom else -1
+        above = counts.get(high + 1, 0) if high < top else -1
+        if below >= above:
+            low -= 1
+            included += below
+        else:
+            high += 1
+            included += above
+
+    def edge(band):
+        return fmt(Decimal(band), s["digits"])
+
+    return {
+        "bars": bars,
+        "total_touches": total,
+        "poc_touches": counts[poc],
+        "poc_band": [edge(poc), edge(poc + 1)],
+        "value_area": [edge(low), edge(high + 1)],
+    }
+
+
 def summary(s):
     rows = s["bars"]["M_15"][-15:]
     require(len(rows) == 15, "M15 volatility requires 15 completed bars")
@@ -254,6 +412,12 @@ def review(req, old=None):
     s, revisions = reconcile(req, old)
     metrics = summary(s)
     tick = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
+    tick["context"] = {
+        "H1_EMA20": hourly_ema20(s),
+        "session_M5_tick_weighted_VWAP_estimate": session_vwap(s),
+        "M15_relative_tick_volume": relative_volume(s),
+        "prior_M5_time_price_profile": time_price_profile(s),
+    }
     states = {r["id"]: events(s, r) for r in s["rules"]}
     if old is None:
         tick.update(metrics)
