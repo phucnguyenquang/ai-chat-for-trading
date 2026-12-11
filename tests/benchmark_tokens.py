@@ -52,6 +52,7 @@ for start, end in [("08:15", "08:46"), ("09:51", "09:53")]:
         for name, s in [
             ("full candles", candle_json(full, full["since"])),
             ("one-bar overlap", candle_json(inc, overlap)),
+            ("fast revalidation", candle_json(inc, x.fetch_from(old, fast=True))),
             ("setup revalidation", candle_json(inc, x.fetch_from(old))),
             ("check stdout", cli(folder, "check", full)),
             ("update stdout", cli(folder, "update", inc, "--baseline", base)),

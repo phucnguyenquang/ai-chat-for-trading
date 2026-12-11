@@ -1,0 +1,400 @@
+"""Request validation, fast/full window computation, candle reconciliation, and review packets."""
+
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+
+from .constants import FIELDS, PERIOD, PRICE_FORMATS, SCALE
+from .errors import HelperError, require
+from .indicators import (
+    hourly_ema20,
+    killzone_context,
+    relative_volume,
+    session_vwap,
+    summary,
+    time_price_profile,
+    trading,
+    volatility_regime,
+)
+from .pricing import fmt, normalize_bar_price, normalize_quote, risk
+from .rules import events, validate_blackouts, validate_predicate
+from .zones import detect_zones
+
+
+def validate(req: dict[str, Any]) -> None:
+    feed, symbol, digits = req["feed"], req["symbol"], req["digits"]
+    require(
+        feed and symbol and req["instrument"] == "XAUUSD",
+        "verify feed and XAUUSD mapping",
+        code="INVALID_INSTRUMENT",
+    )
+    require(
+        type(digits) is int and 0 <= digits <= 5,
+        "invalid precision",
+        code="PRECISION_ERROR",
+    )
+    price_format = req.get("price_format", "ctrader_int")
+    require(
+        price_format in PRICE_FORMATS,
+        "invalid price_format",
+        code="INVALID_PRICE_FORMAT",
+    )
+    require(
+        type(req.get("provisional", False)) is bool,
+        "invalid provisional flag",
+        code="INVALID_PROVISIONAL",
+    )
+    if "fast_window" in req and req["fast_window"] is not None:
+        require(
+            type(req["fast_window"]) is bool,
+            "fast_window must be boolean",
+            code="INVALID_FAST_WINDOW",
+        )
+    if "profile_step" in req and req["profile_step"] is not None and req["profile_step"] != "auto":
+        from .pricing import price as parse_px
+        ps = parse_px(req["profile_step"])
+        require(
+            ps > 0 and ps == parse_px(fmt(ps, digits)),
+            "invalid profile_step",
+            code="INVALID_PROFILE_STEP",
+        )
+    prior, current, end = req["session"]
+    require(
+        prior < current <= req["asof"] < end,
+        "outside session: rebuild",
+        code="OUTSIDE_SESSION",
+    )
+    require(
+        all(t % PERIOD["M_5"] == 0 for t in req["session"]),
+        "unaligned session",
+        code="UNALIGNED_SESSION",
+    )
+    require(set(req["since"]) == set(PERIOD), "missing history start", code="MISSING_SINCE")
+    for p, start in req["since"].items():
+        require(
+            start % PERIOD[p] == 0 and start < req["asof"],
+            "invalid history start",
+            code="INVALID_SINCE",
+            period=p,
+        )
+    for a, b in req["breaks"]:
+        require(
+            a < b and a % PERIOD["M_5"] == b % PERIOD["M_5"] == 0,
+            "invalid break",
+            code="INVALID_BREAK",
+        )
+    history = req.get("comparison_sessions", [])
+    require(
+        isinstance(history, list) and len(history) <= 20,
+        "invalid comparison sessions",
+        code="INVALID_COMPARISON_SESSIONS",
+    )
+    previous_end: int | None = None
+    for a, b in history:
+        require(
+            all(type(t) is int and t % PERIOD["M_5"] == 0 for t in (a, b))
+            and a < b <= current
+            and (previous_end is None or previous_end <= a),
+            "invalid comparison session bounds",
+            code="INVALID_COMPARISON_SESSIONS",
+        )
+        previous_end = b
+
+    if req.get("quote") is not None:
+        normalize_quote(req["quote"], digits, price_format, req["asof"])
+    if req.get("blackout_windows") is not None:
+        validate_blackouts(req["blackout_windows"])
+
+    ids: set[str] = set()
+    for rule in req["rules"]:
+        require(
+            rule["id"] and rule["id"] not in ids,
+            "duplicate or empty setup id",
+            code="INVALID_RULE_ID",
+        )
+        ids.add(rule["id"])
+        require(
+            current <= rule["after"] < end,
+            "invalid setup activation",
+            code="INVALID_ACTIVATION",
+            rule_id=rule["id"],
+        )
+        if "expires_at" in rule and rule["expires_at"] is not None:
+            exp = rule["expires_at"]
+            require(
+                type(exp) is int
+                and exp % PERIOD["M_5"] == 0
+                and rule["after"] < exp <= end,
+                "invalid setup expiry",
+                code="INVALID_EXPIRY",
+                rule_id=rule["id"],
+            )
+        if rule.get("blackout_windows") is not None:
+            validate_blackouts(rule["blackout_windows"])
+        require(rule["steps"], "missing trigger steps", code="MISSING_STEPS", rule_id=rule["id"])
+        validate_predicate(rule["invalid"], req, rule["after"])
+        for idx, step in enumerate(rule["steps"]):
+            validate_predicate(step, req, rule["after"])
+            if idx == 0:
+                require(
+                    step.get("within_bars") is None and not step.get("allow_same_bar"),
+                    "within_bars and allow_same_bar apply only after step 1",
+                    code="INVALID_PREDICATE",
+                    rule_id=rule["id"],
+                )
+            if "invalid" in step and step["invalid"] is not None:
+                validate_predicate(step["invalid"], req, rule["after"])
+        if "plan" in rule:
+            risk(rule["plan"], digits)
+
+
+def fetch_from(old: dict[str, Any], fast: bool = False) -> dict[str, int]:
+    """Inclusive opens covering every candle used by the published review.
+
+    When fast=True, skips re-fetching historical 20-day comparison_sessions M_15
+    bars already verified and cached inside the baseline snapshot (~93% fewer M_15 bars).
+    """
+    prior = old["session"][0]
+    m15 = PERIOD["M_15"]
+    m15_start = min(prior, old["bars"]["M_15"][-15]["timestamp"])
+    history = old.get("comparison_sessions", [])
+    if history and not fast:
+        m15_start = min(m15_start, history[0][0])
+    return {
+        "H_1": old["since"]["H_1"],
+        "M_15": max(old["since"]["M_15"], m15_start // m15 * m15),
+        "M_5": max(old["since"]["M_5"], prior),
+    }
+
+
+def reconcile(
+    req: dict[str, Any],
+    old: dict[str, Any] | None = None,
+    fast: bool = False,
+) -> tuple[dict[str, Any], dict[str, list[int]]]:
+    validate(req)
+    starts = req["since"]
+    price_format = req.get("price_format", "ctrader_int")
+    use_fast = fast or bool(req.get("fast_window", False))
+    if old is not None:
+        for k in (
+            "instrument",
+            "feed",
+            "symbol",
+            "digits",
+            "session",
+            "breaks",
+            "since",
+            "rules",
+        ):
+            require(
+                req[k] == old[k],
+                f"{k} changed: rebuild",
+                code="REBUILD_REQUIRED",
+                field=k,
+            )
+        require(
+            price_format == old.get("price_format", "ctrader_int"),
+            "price_format changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="price_format",
+        )
+        require(
+            req.get("provisional", False) == old.get("provisional", False),
+            "provisional changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="provisional",
+        )
+        require(
+            req["asof"] >= old["asof"],
+            "older update: rebuild",
+            code="REBUILD_REQUIRED",
+            field="asof",
+        )
+        require(
+            req.get("comparison_sessions", []) == old.get("comparison_sessions", []),
+            "comparison sessions changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="comparison_sessions",
+        )
+        require(
+            req.get("blackout_windows", []) == old.get("blackout_windows", []),
+            "blackout_windows changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="blackout_windows",
+        )
+        require(
+            req.get("profile_step") == old.get("profile_step"),
+            "profile_step changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="profile_step",
+        )
+        require(
+            req.get("timezone") == old.get("timezone"),
+            "timezone changed: rebuild",
+            code="REBUILD_REQUIRED",
+            field="timezone",
+        )
+        starts = fetch_from(old, fast=use_fast)
+    bars: dict[str, list[dict[str, Any]]] = {}
+    changed: dict[str, list[int]] = {}
+    for p, step in PERIOD.items():
+        incoming: dict[int, dict[str, Any]] = {}
+        for r in req["bars"][p]:
+            t = r["timestamp"]
+            require(
+                type(t) is int and t % step == 0,
+                "unaligned timestamp",
+                code="UNALIGNED_TIMESTAMP",
+                period=p,
+                timestamp=t,
+            )
+            if t < starts[p] or t + step > req["asof"]:
+                continue
+            prices = [
+                normalize_bar_price(r[k], req["digits"], price_format) for k in FIELDS
+            ]
+            o, h, l, c = prices
+            require(
+                l <= min(o, c) <= max(o, c) <= h,
+                "invalid OHLC",
+                code="INVALID_OHLC",
+                period=p,
+                timestamp=t,
+            )
+            clean: dict[str, Any] = {"timestamp": t, **dict(zip(FIELDS, prices))}
+            if p in ("M_15", "M_5") and r.get("volume") is not None:
+                volume = r["volume"]
+                require(
+                    type(volume) is int and volume >= 0,
+                    f"invalid {p} tick volume",
+                    code="INVALID_VOLUME",
+                    period=p,
+                    timestamp=t,
+                )
+                clean["volume"] = volume
+            require(
+                t not in incoming or incoming[t] == clean,
+                "conflicting duplicate",
+                code="CONFLICTING_DUPLICATE",
+                period=p,
+                timestamp=t,
+            )
+            incoming[t] = clean
+        expected = {
+            t
+            for t in range(starts[p], req["asof"] - step + 1, step)
+            if trading(req, t, step)
+        }
+        if incoming.keys() != expected:
+            missing = sorted(expected - incoming.keys())[:20]
+            unexpected = sorted(incoming.keys() - expected)[:20]
+            raise HelperError(
+                f"{p} incomplete or off-session: refetch",
+                code="INCOMPLETE_BARS",
+                period=p,
+                expected_from=starts[p],
+                missing_opens=missing,
+                unexpected_opens=unexpected,
+            )
+        cached = {r["timestamp"]: r for r in old["bars"][p]} if old else {}
+        changed[p] = [t for t in incoming if t in cached and cached[t] != incoming[t]]
+        cached.update(incoming)
+        bars[p] = [cached[t] for t in sorted(cached)]
+        require(
+            bars[p],
+            f"no completed {p} bars",
+            code="NO_COMPLETED_BARS",
+            period=p,
+        )
+    # Strip transient fast_window flag from saved state so fast and full snapshots remain identical.
+    base_state = {k: v for k, v in req.items() if k not in ("fast_window", "quote")}
+    return {**base_state, "bars": bars}, changed
+
+
+def evidence_row(row: dict[str, Any], digits: int) -> list[Any]:
+    return [row["timestamp"], *[fmt(Decimal(row[k]) / SCALE, digits) for k in FIELDS]]
+
+
+def _build_context(s: dict[str, Any], tr14_mean: str) -> dict[str, Any]:
+    ctx: dict[str, Any] = {
+        "H1_EMA20": hourly_ema20(s),
+        "session_M5_tick_weighted_VWAP_estimate": session_vwap(s),
+        "M15_relative_tick_volume": relative_volume(s),
+        "M15_TR14_regime": volatility_regime(s, tr14_mean),
+        "prior_M5_time_price_profile": time_price_profile(s),
+    }
+    kz = killzone_context(s)
+    if kz is not None:
+        ctx["killzones"] = kz
+    return ctx
+
+
+def review(
+    req: dict[str, Any],
+    old: dict[str, Any] | None = None,
+    fast: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    price_format = req.get("price_format", "ctrader_int")
+    quote_summary = (
+        normalize_quote(req["quote"], req["digits"], price_format, req["asof"])
+        if req.get("quote") is not None
+        else None
+    )
+    s, revisions = reconcile(req, old, fast=fast)
+    metrics = summary(s)
+    tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
+    if s.get("provisional"):
+        tick["provisional"] = True
+    if quote_summary is not None:
+        tick["quote"] = quote_summary
+    tick["context"] = _build_context(s, metrics["M15_TR14_mean"])
+    states = {r["id"]: events(s, r) for r in s["rules"]}
+    if old is None:
+        tick.update(metrics)
+        zone_info = detect_zones(s, metrics["M15_TR14_mean"])
+        tick["zone_tolerance"] = zone_info["tolerance"]
+        tick["zones"] = zone_info["zones"]
+        tick["coverage"] = {
+            p: [v[0]["timestamp"], v[-1]["timestamp"], len(v)]
+            for p, v in s["bars"].items()
+        }
+        tick["recent"] = {}
+        for p, count in [("H_1", 3), ("M_15", 6), ("M_5", 6)]:
+            tick["recent"][p] = [
+                evidence_row(r, s["digits"]) for r in s["bars"][p][-count:]
+            ]
+        tick["events"] = states
+        tick["plans"] = {
+            r["id"]: risk(r["plan"], s["digits"], quote_summary=quote_summary)
+            for r in s["rules"]
+            if "plan" in r
+        }
+    else:
+        tick["baseline"] = old["asof"]
+        tick["new"] = {
+            p: len(rows) - len(old["bars"][p]) for p, rows in s["bars"].items()
+        }
+        before = summary(old)
+        tick.update({k: v for k, v in metrics.items() if before[k] != v})
+        for rule in s["rules"]:
+            key = rule["id"]
+            earlier = events(old, rule)
+            later = states[key]
+            if earlier != later:
+                tick.setdefault("events", {})[key] = {
+                    "retract": [e for e in earlier if e not in later],
+                    "add": [e for e in later if e not in earlier],
+                }
+        if any(revisions.values()):
+            tick["revised_opens"] = {p: v for p, v in revisions.items() if v}
+        if quote_summary is not None:
+            spread_checks = {
+                r["id"]: risk(r["plan"], s["digits"], quote_summary=quote_summary)["spread_ok"]
+                for r in s["rules"]
+                if "plan" in r and r["plan"].get("max_spread") is not None
+            }
+            if spread_checks:
+                tick["spread_ok"] = spread_checks
+    return tick, s

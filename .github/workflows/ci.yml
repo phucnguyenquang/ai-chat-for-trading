@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Compile Python modules
+        run: python -m compileall -q scripts tests
+
+      - name: Run replay & property-based fuzz test suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Strict static type check & lint (mypy + ruff)
+        if: matrix.python-version == '3.12'
+        run: |
+          python -m pip install --quiet mypy ruff
+          mypy --strict scripts/xauusd.py scripts/xauusd_lib
+          ruff check --target-version py310 scripts tests

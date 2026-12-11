@@ -681,11 +681,22 @@ class Replay(unittest.TestCase):
         _, state = x.review(req)
         report = x.grade_journal(state)
         by_id = {item["id"]: item for item in report["setups"]}
-        self.assertEqual(by_id["fixture"]["status"], "invalidated")
+        self.assertEqual(by_id["fixture"]["status"], "triggered")
         self.assertEqual(by_id["fixture"]["triggered_at"], at(11, "08:20"))
-        self.assertIn(by_id["fixture"]["outcome"], ("stop", "tp1", "tp2", "open"))
+        self.assertEqual(by_id["fixture"]["post_trigger_invalidated_at"], at(11, "08:45"))
+        self.assertEqual(by_id["fixture"]["fill_status"], "unfilled")
+        self.assertEqual(by_id["fixture"]["outcome"], "unfilled_invalidated")
+        self.assertEqual(by_id["ambiguous"]["status"], "triggered")
+        self.assertEqual(by_id["ambiguous"]["fill_status"], "filled")
         self.assertEqual(by_id["ambiguous"]["outcome"], "ambiguous_bar")
         self.assertEqual(by_id["ambiguous"]["first_hit_time"], at(11, "08:25"))
+
+        # Verify pre-trigger invalidation still reports status == 'invalidated'.
+        pre_inv = request("08:46")
+        pre_inv["rules"][0]["steps"][0]["all"] = [["close", "<", "3000.00"]]
+        _, pre_state = x.review(pre_inv)
+        pre_rep = x.grade_journal(pre_state)
+        self.assertEqual(pre_rep["setups"][0]["status"], "invalidated")
 
     def test_new_cli_subcommands(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -736,6 +747,485 @@ class Replay(unittest.TestCase):
             sz_res = run("size", size_path)
             self.assertEqual(sz_res.returncode, 0)
             self.assertEqual(json.loads(sz_res.stdout)["lots"], "0.20")
+
+    def test_symmetric_zones_anchors_and_scoring(self):
+        # Verify symmetric diameter clustering: two pivots 1.80 * tolerance apart merge into one cluster,
+        # which previously failed when anchor was pinned to the highest pivot (1.0 * tolerance cap).
+        req = request("09:53")
+        # Construct controlled synthetic bars with TR14 = 5.00 -> tolerance = 1.00 (diameter <= 2.00).
+        base_t = req["session"][0]
+        m15_rows = []
+        for i in range(-15, 20):
+            t = base_t + i * x.PERIOD["M_15"]
+            if not x.trading(req, t, x.PERIOD["M_15"]) or t + x.PERIOD["M_15"] > req["asof"]:
+                continue
+            m15_rows.append(
+                {
+                    "timestamp": t,
+                    "open": 360000000,
+                    "high": 360500000,
+                    "low": 360000000,
+                    "close": 360200000,
+                }
+            )
+        # Inject two 3-bar swing highs on M_15 at 3660.90 and 3659.10 (1.80 USD apart, <= 2 * 1.00 tol)
+        # and a third swing high at 3658.40 (2.50 USD below 3660.90 -> must form separate cluster).
+        m15_rows[-8]["high"] = 366090000
+        m15_rows[-5]["high"] = 365910000
+        m15_rows[-2]["high"] = 365840000
+        synth_s = {
+            "digits": 2,
+            "asof": m15_rows[-1]["timestamp"] + x.PERIOD["M_15"],
+            "session": [m15_rows[2]["timestamp"], m15_rows[8]["timestamp"], m15_rows[-1]["timestamp"] + 10 * x.PERIOD["M_15"]],
+            "breaks": [],
+            "bars": {
+                "H_1": [],
+                "M_15": m15_rows,
+                "M_5": [
+                    {
+                        "timestamp": m15_rows[2]["timestamp"] + j * x.PERIOD["M_5"],
+                        "open": 360200000,
+                        "high": 360500000,
+                        "low": 360000000,
+                        "close": 360200000,
+                    }
+                    for j in range((m15_rows[-1]["timestamp"] + x.PERIOD["M_15"] - m15_rows[2]["timestamp"]) // x.PERIOD["M_5"])
+                ],
+            },
+        }
+        z_out = x.detect_zones(synth_s, tr14_mean="5.00")
+        self.assertEqual(z_out["tolerance"], "1.00")
+        merged = [z for z in z_out["zones"] if z["zone"] == ["3659.10", "3660.90"]]
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["role"], "resistance")
+        self.assertGreaterEqual(merged[0]["score"], 4)
+
+        # Real fixture zones include role, state, score, and prior.close (PDC).
+        pkt, _ = x.review(req)
+        self.assertIn("close", pkt["prior"])
+        for z in pkt["zones"]:
+            self.assertIn(z["role"], ("resistance", "support", "in_zone"))
+            self.assertIn(z["state"], ("fresh", "multi_test", "flipped", "testing"))
+            self.assertGreater(z["score"], 0)
+
+    def test_journal_bid_ask_spread_partial_tp_and_breakeven(self):
+        # Build clean synthetic post-trigger M5 path to verify:
+        # 1) Short stop hit on Ask (Bid high 3659.40 + 0.15 spread = 3659.55 >= 3659.50 stop)
+        # 2) Long limit missed on Ask (Bid low 3650.00 + 0.20 spread = 3650.20 > 3650.00 limit)
+        # 3) Partial TP (50% at TP1 +2R, 50% stopped at breakeven -> +1.00 gross R)
+        t0 = at(11, "08:00")
+        m5 = [
+            # 08:00 trigger bar
+            {"timestamp": t0, "open": 365500000, "high": 365600000, "low": 365400000, "close": 365500000},
+            # 08:05 fills 3655.00 short & 3655.00 long; Bid high 3659.40, Bid low 3650.00
+            {"timestamp": t0 + 300000, "open": 365500000, "high": 365940000, "low": 365450000, "close": 365600000},
+            # 08:10 drops to 3651.00 (hits partial_be TP1 at 3651.00; Bid low 3650.00 for long_limit)
+            {"timestamp": t0 + 600000, "open": 365600000, "high": 365600000, "low": 365000000, "close": 365150000},
+            # 08:15 bounces back to 3655.20 (hits partial_be moved breakeven stop at 3655.00, below initial 3657.00 stop!)
+            {"timestamp": t0 + 900000, "open": 365150000, "high": 365520000, "low": 365150000, "close": 365510000},
+        ]
+        state = {
+            "feed": "synthetic",
+            "symbol": "XAUUSD",
+            "digits": 2,
+            "asof": t0 + 1200000,
+            "bars": {"H_1": [], "M_15": [], "M_5": m5},
+            "rules": [
+                {
+                    "id": "short_ask_stop",
+                    "after": t0,
+                    "steps": [{"period": "M_5", "all": [["close", "==", "3655.00"]]}],
+                    "invalid": {"period": "M_5", "all": [["close", ">", "4000.00"]]},
+                    "plan": {
+                        "direction": "short",
+                        "entry": "3655.00",
+                        "stop": "3659.50",
+                        "targets": ["3645.00"],
+                        "costs": {"spread": "0.15"},
+                    },
+                },
+                {
+                    "id": "long_ask_unfilled",
+                    "after": t0,
+                    "steps": [{"period": "M_5", "all": [["close", "==", "3655.00"]]}],
+                    "invalid": {"period": "M_5", "all": [["close", "<", "3000.00"]]},
+                    "plan": {
+                        "direction": "long",
+                        "entry": "3650.00",
+                        "entry_mode": "limit",
+                        "stop": "3645.00",
+                        "targets": ["3660.00"],
+                        "costs": {"spread": "0.20"},
+                    },
+                },
+                {
+                    "id": "partial_be",
+                    "after": t0,
+                    "steps": [{"period": "M_5", "all": [["close", "==", "3655.00"]]}],
+                    "invalid": {"period": "M_5", "all": [["close", ">", "4000.00"]]},
+                    "plan": {
+                        "direction": "short",
+                        "entry": "3655.00",
+                        "entry_mode": "trigger_close",
+                        "stop": "3660.00",
+                        "targets": ["3645.00", "3635.00"],
+                        "weights": ["0.5", "0.5"],
+                        "breakeven_after_tp": 1,
+                    },
+                },
+            ],
+        }
+        # Adjust 08:10 low to 3645.00 so partial_be hits TP1 (+2.0R on 50%), while long_ask_unfilled entry is 3644.90 (Bid low 3645.00 + 0.20 = 3645.20 > 3644.90).
+        m5[2]["low"] = 364500000
+        state["rules"][1]["plan"]["entry"] = "3644.90"
+        state["rules"][1]["plan"]["stop"] = "3640.00"
+
+        graded = {r["id"]: r for r in x.grade_journal(state)["setups"]}
+        self.assertEqual(graded["short_ask_stop"]["outcome"], "stop")
+        self.assertEqual(graded["short_ask_stop"]["execution_basis"], "bid_ask_spread")
+        self.assertEqual(graded["long_ask_unfilled"]["fill_status"], "unfilled")
+        self.assertEqual(graded["long_ask_unfilled"]["outcome"], "unfilled")
+        self.assertEqual(graded["partial_be"]["outcome"], "tp1")
+        self.assertTrue(graded["partial_be"]["breakeven_exit"])
+        # 50% * (+2.0R) + 50% * (0.0R at breakeven) = +1.00R
+        self.assertEqual(graded["partial_be"]["realized_gross_R"], "1.00")
+
+    def test_candle_anatomy_within_bars_blackout_and_quote_gate(self):
+        req = request("09:05")
+        req["quote"] = {"bid": 365789000, "ask": 365801000, "timestamp": at(11, "09:04")}
+        req["blackout_windows"] = [
+            {"start": at(11, "08:18"), "end": at(11, "08:22"), "label": "Fed Speech"}
+        ]
+        req["rules"] = [
+            # Blocked by Fed Speech blackout at 08:20
+            {
+                "id": "news_blocked",
+                "after": at(11, "08:15"),
+                "steps": [
+                    {
+                        "period": "M_5",
+                        "all": [
+                            ["upper_wick_ratio", ">=", "0.20"],
+                            ["close", "<", "open"],
+                        ],
+                    }
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+                "plan": {
+                    "direction": "short",
+                    "entry": "3655.00",
+                    "stop": "3660.00",
+                    "targets": ["3645.00"],
+                    "max_spread": "0.10",
+                },
+            },
+            # Same-bar 2-step trigger using allow_same_bar + any + prev_low after blackout ends
+            {
+                "id": "same_bar_retest",
+                "after": at(11, "08:45"),
+                "steps": [
+                    {"period": "M_5", "any": [["high", ">=", "3668.00"], ["low", "<=", "3659.00"]]},
+                    {
+                        "period": "M_5",
+                        "within_bars": 1,
+                        "allow_same_bar": True,
+                        "all": [["close", "<", "prev_close"], ["body_ratio", ">=", "0.10"]],
+                    },
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+            },
+            # Step 1 expires after within_bars=1 fails to match
+            {
+                "id": "within_bars_timeout",
+                "after": at(11, "08:45"),
+                "steps": [
+                    {"period": "M_5", "all": [["low", "<=", "3659.00"]]},
+                    {"period": "M_5", "within_bars": 1, "all": [["close", "<", "3500.00"]]},
+                ],
+                "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+            },
+        ]
+        pkt, state = x.review(req)
+        self.assertEqual(pkt["quote"]["spread"], "0.12")
+        self.assertFalse(pkt["plans"]["news_blocked"]["spread_ok"])
+        self.assertEqual(pkt["events"]["news_blocked"][0][0], "blocked_by_news")
+        self.assertEqual(pkt["events"]["news_blocked"][0][3]["blackout"], "Fed Speech")
+        self.assertEqual(
+            [e[0] for e in pkt["events"]["same_bar_retest"]], ["step", "triggered"]
+        )
+        # Both steps matched on the exact same 08:45->08:50 M5 bar!
+        self.assertEqual(
+            pkt["events"]["same_bar_retest"][0][1],
+            pkt["events"]["same_bar_retest"][1][1],
+        )
+        self.assertEqual(
+            [e[0] for e in pkt["events"]["within_bars_timeout"]], ["step", "expired"]
+        )
+        self.assertEqual(
+            x.grade_journal(state)["setups"][0]["status"], "blocked_by_news"
+        )
+
+    def test_killzones_regime_auto_profile_and_fast_window(self):
+        # 1. Verify killzones on real IC Markets fixture
+        req = request("09:53")
+        pkt, _ = x.review(req)
+        kz = pkt["context"]["killzones"]
+        self.assertEqual(kz["active"], "asia")  # 09:53 UTC+7 = 21:53 EST (Asia session)
+        self.assertIn("asia", kz["ranges"])
+
+        # 2. Verify 20-session M15_TR14_regime, auto profile_step, and >90% M15 bar reduction with fast_window
+        day = 24 * x.PERIOD["H_1"]
+        current = 22 * day
+        starts = [i * day for i in range(1, 21)]
+        full_req = {
+            "feed": "fixture",
+            "symbol": "XAUUSD",
+            "instrument": "XAUUSD",
+            "digits": 2,
+            "profile_step": "auto",
+            "rules": [],
+            "breaks": [],
+            "asof": current + 4 * x.PERIOD["H_1"],
+            "session": [21 * day, current, current + day],
+            "comparison_sessions": [[t, t + 23 * x.PERIOD["H_1"]] for t in starts],
+            "since": {"H_1": 21 * day, "M_15": starts[0] - 4 * x.PERIOD["H_1"], "M_5": 21 * day},
+            "bars": {},
+        }
+        for p, step in x.PERIOD.items():
+            rows = []
+            for t in range(full_req["since"][p], full_req["asof"], step):
+                # Prior session has $120 range (-> auto profile step $5.00), earlier comparison sessions $10, current session $30
+                if 21 * day <= t < current:
+                    rng = 120 * x.SCALE
+                elif t >= current:
+                    rng = 30 * x.SCALE
+                else:
+                    rng = 10 * x.SCALE
+                row = {
+                    "timestamp": t,
+                    "open": 3600 * x.SCALE,
+                    "high": (3600 * x.SCALE) + rng,
+                    "low": 3600 * x.SCALE,
+                    "close": 3600 * x.SCALE + (rng // 2),
+                }
+                if p in ("M_15", "M_5"):
+                    row["volume"] = 100
+                rows.append(row)
+            full_req["bars"][p] = rows
+
+        base_pkt, base_state = x.review(full_req)
+        self.assertEqual(base_pkt["context"]["prior_M5_time_price_profile"]["step"], "5.00")
+        reg = base_pkt["context"]["M15_TR14_regime"]
+        self.assertEqual(reg["samples"], 20)
+        self.assertEqual(reg["regime"], "expanded")
+        self.assertEqual(reg["ratio"], "3.00")
+
+        full_win = x.fetch_from(base_state, fast=False)
+        fast_win = x.fetch_from(base_state, fast=True)
+        # Advance 15 minutes
+        next_asof = full_req["asof"] + x.PERIOD["M_15"]
+        next_full = copy.deepcopy(full_req)
+        next_full["asof"] = next_asof
+        for p, step in x.PERIOD.items():
+            for t in range(full_req["asof"], next_asof, step):
+                if t % step == 0 and t + step <= next_asof:
+                    row = {
+                        "timestamp": t,
+                        "open": 3600 * x.SCALE,
+                        "high": 3630 * x.SCALE,
+                        "low": 3600 * x.SCALE,
+                        "close": 3615 * x.SCALE,
+                        "volume": 100,
+                    }
+                    if p == "H_1":
+                        del row["volume"]
+                    next_full["bars"][p].append(row)
+
+        fast_m15_bars = [
+            r for r in next_full["bars"]["M_15"] if r["timestamp"] >= fast_win["M_15"]
+        ]
+        full_m15_bars = [
+            r for r in next_full["bars"]["M_15"] if r["timestamp"] >= full_win["M_15"]
+        ]
+        # Fast window fetches >90% fewer M15 bars!
+        self.assertLess(len(fast_m15_bars), len(full_m15_bars) * 0.10)
+
+        fast_inc = copy.deepcopy(next_full)
+        fast_inc["bars"] = {
+            p: [r for r in rows if r["timestamp"] >= fast_win[p]]
+            for p, rows in next_full["bars"].items()
+        }
+        upd_pkt, upd_state = x.review(fast_inc, base_state, fast=True)
+        ref_pkt, ref_state = x.review(next_full)
+        self.assertEqual(upd_state, ref_state)
+        self.assertEqual(upd_pkt["context"], ref_pkt["context"])
+
+    def test_ingest_structured_errors_schema_and_ledger_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            def run(*args):
+                return subprocess.run(
+                    [sys.executable, ROOT / "scripts/xauusd.py", *args],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+
+            # 1. Schema CLI
+            sch_res = run("schema", "--target", "check")
+            self.assertEqual(sch_res.returncode, 0)
+            self.assertEqual(json.loads(sch_res.stdout)["properties"]["instrument"]["const"], "XAUUSD")
+
+            # 2. Structured JSON error with exact missing_opens on stderr
+            bad_req = request("09:53")
+            dropped_ts = bad_req["bars"]["M_5"].pop(5)["timestamp"]
+            bad_path = d / "bad.json"
+            bad_path.write_text(json.dumps(bad_req))
+            err_res = run("check", bad_path)
+            self.assertNotEqual(err_res.returncode, 0)
+            err_json = json.loads(err_res.stderr)
+            self.assertEqual(err_json["error_code"], "INCOMPLETE_BARS")
+            self.assertEqual(err_json["details"]["period"], "M_5")
+            self.assertIn(dropped_ts, err_json["details"]["missing_opens"])
+
+            # 3. Direct ingest of raw cTrader delta trendbars + paginated chunks + raw spot quote
+            full_req = request("09:53")
+            for p in x.PERIOD:
+                # Convert M_5 into cTrader delta trendbars across 2 overlapping pages!
+                if p == "M_5":
+                    delta_bars = [
+                        {
+                            "utcTimestampInMinutes": r["timestamp"] // 60000,
+                            "low": r["low"],
+                            "deltaOpen": r["open"] - r["low"],
+                            "deltaHigh": r["high"] - r["low"],
+                            "deltaClose": r["close"] - r["low"],
+                            "volume": r.get("volume", 10),
+                        }
+                        for r in RAW["M_5"]
+                    ]
+                    mid = len(delta_bars) // 2
+                    (d / "m5_p1.json").write_text(json.dumps({"trendbar": delta_bars[: mid + 3]}))
+                    (d / "m5_p2.json").write_text(json.dumps({"trendbar": delta_bars[mid:]}))
+                else:
+                    (d / f"{p}.json").write_text(json.dumps({"bars": RAW[p]}))
+
+            (d / "quote.json").write_text(
+                json.dumps({"spot": {"bid": 364850000, "ask": 364862000, "timestamp": at(11, "09:53")}})
+            )
+            ingest_cfg = {
+                "feed": "IC Markets remote",
+                "symbol": "XAUUSD",
+                "digits": 2,
+                "asof": at(11, "09:53"),
+                "since": full_req["since"],
+                "comparison_sessions": [],
+                "schedule_config": {"preset": "ic_markets_xauusd"},
+                "bars_files": {
+                    "H_1": "H_1.json",
+                    "M_15": "M_15.json",
+                    "M_5": ["m5_p1.json", "m5_p2.json"],
+                },
+                "quote_file": "quote.json",
+                "rules": [
+                    {
+                        "id": "short_win",
+                        "after": at(11, "08:55"),
+                        "steps": [{"period": "M_5", "all": [["high", ">=", "3666.00"]]}],
+                        "invalid": {"period": "M_15", "all": [["close", ">", "4000.00"]]},
+                        "plan": {
+                            "direction": "short",
+                            "entry": "3657.15",
+                            "entry_mode": "trigger_close",
+                            "stop": "3662.15",
+                            "targets": ["3647.30"],
+                            "costs": {"spread": "0.12", "commission": "0.07"},
+                        },
+                    }
+                ],
+            }
+            ing_cfg_path = d / "ingest_cfg.json"
+            ing_out_path = d / "ingested_req.json"
+            snap_path = d / "snap.json"
+            ledger_path = d / "journal.jsonl"
+            ing_cfg_path.write_text(json.dumps(ingest_cfg))
+
+            ing_res = run("ingest", ing_cfg_path, "--out", ing_out_path)
+            self.assertEqual(ing_res.returncode, 0, ing_res.stderr)
+            ing_meta = json.loads(ing_res.stdout)
+            self.assertEqual(ing_meta["quote"]["spread"], "0.12")
+
+            chk_res = run("check", ing_out_path, "--save", snap_path)
+            self.assertEqual(chk_res.returncode, 0, chk_res.stderr)
+
+            # 4. Ledger record (idempotent upsert) + stats
+            rec1 = run("ledger", snap_path, "--ledger", ledger_path)
+            self.assertEqual(rec1.returncode, 0, rec1.stderr)
+            rec2 = run("ledger", snap_path, "--ledger", ledger_path)
+            self.assertEqual(rec2.returncode, 0, rec2.stderr)
+            self.assertEqual(json.loads(rec2.stdout)["total_records"], 1)
+
+            st_res = run("ledger", "--action", "stats", "--ledger", ledger_path)
+            self.assertEqual(st_res.returncode, 0, st_res.stderr)
+            stats = json.loads(st_res.stdout)
+            self.assertEqual(stats["wins"], 1)
+            self.assertEqual(stats["win_rate"], "1.00")
+            self.assertIn("expectancy_net_R", stats)
+            self.assertIn("asia", stats["by_killzone"])
+
+    def test_audit_edge_cases(self):
+        # 1. Reject within_bars / allow_same_bar on first step (step index 0)
+        bad_step0 = request("09:53")
+        bad_step0["rules"][0]["steps"][0]["within_bars"] = 2
+        with self.assertRaisesRegex(ValueError, "after step 1"):
+            x.review(bad_step0)
+
+        # 2. Reject mid-session profile_step mutation on update
+        r1 = request("09:51")
+        r1["profile_step"] = "2.00"
+        _, base_s = x.review(r1)
+        r2 = request("09:53", baseline=base_s)
+        r2["profile_step"] = "1.00"
+        with self.assertRaisesRegex(ValueError, "profile_step changed"):
+            x.review(r2, base_s)
+
+        # 3. Unweighted multi-TP that hits TP1 then reverses to stop does not fabricate realized_gross_R
+        t0 = at(11, "08:00")
+        unweighted_state = {
+            "feed": "synthetic",
+            "symbol": "XAUUSD",
+            "digits": 2,
+            "asof": t0 + 900000,
+            "bars": {
+                "H_1": [],
+                "M_15": [],
+                "M_5": [
+                    {"timestamp": t0, "open": 365500000, "high": 365600000, "low": 365400000, "close": 365500000},
+                    {"timestamp": t0 + 300000, "open": 365500000, "high": 365550000, "low": 364500000, "close": 364600000},
+                    {"timestamp": t0 + 600000, "open": 364600000, "high": 366100000, "low": 364600000, "close": 366050000},
+                ],
+            },
+            "rules": [
+                {
+                    "id": "unweighted_tp1_then_stop",
+                    "after": t0,
+                    "steps": [{"period": "M_5", "all": [["close", "==", "3655.00"]]}],
+                    "invalid": {"period": "M_5", "all": [["close", ">", "4000.00"]]},
+                    "plan": {
+                        "direction": "short",
+                        "entry": "3655.00",
+                        "entry_mode": "trigger_close",
+                        "stop": "3660.00",
+                        "targets": ["3645.00", "3635.00"],
+                    },
+                }
+            ],
+        }
+        g_item = x.grade_journal(unweighted_state)["setups"][0]
+        self.assertEqual(g_item["outcome"], "tp1")
+        self.assertEqual(g_item["stopped_at"], t0 + 900000)
+        self.assertNotIn("realized_gross_R", g_item)
 
 
 if __name__ == "__main__":
