@@ -8,7 +8,11 @@ from pathlib import Path
 
 from test_xauusd import at, request, x
 from xauusd_lib.ingest import _extract_quote_dict
-from xauusd_lib.ledger import _bucket_summary, record_snapshot_to_ledger
+from xauusd_lib.ledger import (
+    _bucket_summary,
+    record_snapshot_to_ledger,
+    summarize_ledger,
+)
 from xauusd_lib.pricing import normalize_quote
 from xauusd_lib.reconcile import register_rules
 
@@ -145,6 +149,45 @@ class AuditRegression(unittest.TestCase):
             with ThreadPoolExecutor(max_workers=4) as pool:
                 list(pool.map(insert, range(12)))
             self.assertEqual(len(path.read_text().splitlines()), 13)
+
+    def test_ledger_counts_direction_before_trigger(self):
+        req = request("08:46")
+        short = req["rules"][0]
+        short["steps"][0]["all"] = [["close", "<", "3000"]]
+        short["invalid"]["all"] = [["close", ">", "4000"]]
+        long = {
+            **short,
+            "id": "invalidated_long",
+            "invalid": {"period": "M_5", "all": [["close", "<", "4000"]]},
+            "plan": {
+                "direction": "long",
+                "entry": "3655",
+                "stop": "3650",
+                "targets": ["3660"],
+            },
+        }
+        req["rules"].append(long)
+        _, snapshot = x.review(req)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ledger.jsonl"
+            record_snapshot_to_ledger(snapshot, path)
+            stats = summarize_ledger(path)
+            self.assertEqual(stats["status_counts"], {"invalidated": 1, "pending": 1})
+            self.assertEqual(stats["setups"], 2)
+            for direction in ("long", "short"):
+                bucket = stats["by_direction"][direction]
+                self.assertEqual(bucket["setups"], 1)
+                self.assertEqual(bucket["trigger_rate"], "0.00")
+                self.assertEqual(bucket["triggered"], 0)
+                self.assertEqual(bucket["filled"], 0)
+                self.assertEqual(bucket["net_R_samples"], 0)
+                for metric in (
+                    "fill_rate",
+                    "win_rate",
+                    "expectancy_gross_R",
+                    "expectancy_net_R",
+                ):
+                    self.assertNotIn(metric, bucket)
 
     def test_first_slot_has_twenty_tr14_samples(self):
         sched = x.build_schedule(

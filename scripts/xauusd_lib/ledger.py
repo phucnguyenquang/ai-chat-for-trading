@@ -113,6 +113,8 @@ def _upsert(snapshot: dict[str, Any], graded: dict[str, Any], current_open: int,
             "killzone": kz,
             **item,
         }
+        if direction is not None:
+            record["direction"] = direction
         key = (record["feed"], record["symbol"], record["session_open"], record["id"])
         if key in by_key and by_key[key]["asof"] > record["asof"]:
             continue
