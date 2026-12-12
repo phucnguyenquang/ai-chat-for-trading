@@ -154,6 +154,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                                 "stop": {"type": ["string", "number"]},
                                 "targets": {"type": "array", "minItems": 1},
                                 "weights": {"type": "array", "minItems": 1},
+                                "breakeven_timing": {"enum":["next_bar","immediate"]},
                                 "breakeven_after_tp": {"type": "integer", "minimum": 1},
                                 "max_spread": {"type": ["string", "number"]},
                                 "costs": {"type": "object"},

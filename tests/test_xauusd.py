@@ -1191,7 +1191,7 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile_step changed"):
             x.review(r2, base_s)
 
-        # 3. Unweighted multi-TP that hits TP1 then reverses to stop does not fabricate realized_gross_R
+        # 3. Unweighted multi-TP that hits TP1 then reverses to stop is a full stop in model v2
         t0 = at(11, "08:00")
         unweighted_state = {
             "feed": "synthetic",
@@ -1226,7 +1226,8 @@ class Replay(unittest.TestCase):
         g_item = _grade(unweighted_state)["setups"][0]
         self.assertEqual(g_item["outcome"], "tp1")
         self.assertEqual(g_item["stopped_at"], t0 + 900000)
-        self.assertNotIn("realized_gross_R", g_item)
+        self.assertEqual(g_item["realized_gross_R"], "-1.00")
+        self.assertEqual(g_item["exit_reason"], "stop")
 
     def test_register_closed_market_array_ingest_stale_quote_and_plan_warnings(self):
         # 1. Closed-market weekend schedule & review flags (Saturday 2026-12-12 12:00+07)

@@ -130,3 +130,59 @@ class RevisionTests(unittest.TestCase):
             self.assertEqual(x.record_snapshot_to_ledger(new, path)["upserted"], 0)
             x.record_snapshot_to_ledger(dict(new, provisional=True), path)
             self.assertEqual(len(x.summarize_ledger(path)["by_source"]), 2)
+
+
+class ExecutionTests(unittest.TestCase):
+    def test_breakeven_and_mirror(self):
+        from test_audit import replay
+
+        for sign in (-1, 1):
+
+            def run(bars, sign=sign, **options):
+                candles = [(100, 100, 100, 100)]
+                for o, h, l, c in bars:
+                    candles.append(
+                        (
+                            100 + o * sign,
+                            100 + max(h * sign, l * sign),
+                            100 + min(h * sign, l * sign),
+                            100 + c * sign,
+                        )
+                    )
+                return replay(
+                    candles,
+                    direction="long" if sign > 0 else "short",
+                    entry=100,
+                    stop=100 - 2 * sign,
+                    targets=[100 + sign, 100 + 2 * sign],
+                    breakeven_after_tp=1,
+                    weights=[0.5, 0.5],
+                    **options,
+                )
+
+            bars = [(0, 1, -1, -1), (1, 2, 1, 2)]
+            self.assertEqual(run(bars)["realized_gross_R"], "0.75")
+            self.assertEqual(
+                run(bars, breakeven_timing="immediate")["realized_gross_R"], "0.25"
+            )
+            for bar in [(0, 1, -1, 1), (0, 2, -1, 2)]:
+                self.assertEqual(
+                    run([bar], breakeven_timing="immediate")["outcome"], "ambiguous_bar"
+                )
+            self.assertEqual(run([(-3, 3, -3, 3)])["realized_gross_R"], "-1.50")
+
+    def test_holding_bounds(self):
+        from test_audit import replay
+
+        b = [(100, 100, 100, 100)]
+        result = replay(
+            b + [(110, 110, 100, 100)],
+            entry=100,
+            entry_mode="limit",
+            stop=99,
+            targets=[115],
+        )
+        self.assertNotIn("mfe_R", result)
+        self.assertEqual(result["mfe_R_bounds"], ["0", "10"])
+        result = replay(b + [(100, 120, 100, 120)], entry=100, stop=99, targets=[101])
+        self.assertEqual(result["mfe_R"], "1.00")

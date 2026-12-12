@@ -156,6 +156,8 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
     if "entry_mode" in plan and plan["entry_mode"] is not None:
         require(plan["entry_mode"] in ENTRY_MODES, "invalid entry_mode", code="INVALID_PLAN")
 
+    require(plan.get("breakeven_timing","next_bar") in ("next_bar","immediate"),
+            "unsupported breakeven timing",code="INVALID_PLAN")
     weights: list[Decimal] | None = None
     if "weights" in plan and plan["weights"] is not None:
         raw_w = plan["weights"]

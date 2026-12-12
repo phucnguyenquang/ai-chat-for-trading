@@ -253,7 +253,7 @@ def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     for name, values in (("gross_R", gross_rs), ("net_R", net_rs)):
         out[name + "_samples"] = len(values)
     for field in ("mfe_R", "mae_R"):
-        excursions = [Decimal(r[field]) for r in filled if field in r]
+        excursions = [Decimal(r.get("exact_"+field,r[field])) for r in filled if field in r]
         out[field + "_samples"] = len(excursions)
         if excursions:
             out["avg_" + field] = fmt(sum(excursions, Decimal(0)) / len(excursions), 2)
