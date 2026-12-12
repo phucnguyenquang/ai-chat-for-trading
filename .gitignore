@@ -5,3 +5,6 @@ __pycache__/
 .DS_Store
 reports/journal.jsonl
 reports/journal.jsonl.lock*
+
+# Versioned grade histories, migration copies and locks
+reports/*.jsonl*

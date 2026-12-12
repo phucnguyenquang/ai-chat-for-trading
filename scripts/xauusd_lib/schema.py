@@ -129,6 +129,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                     "type": "object",
                     "required": ["id", "after", "steps", "invalid"],
                     "properties": {
+                        "setup_type":{"type":"string"},
                         "id": {"type": "string", "minLength": 1},
                         "after": {"type": "integer"},
                         "expires_at": {"type": ["integer", "null"]},

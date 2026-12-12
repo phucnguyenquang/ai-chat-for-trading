@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,12 @@ from .errors import HelperError, require
 from .ingest import ingest_feed
 from .io_utils import publish, write_atomic
 from .journal import grade_journal
-from .ledger import DEFAULT_LEDGER, record_snapshot_to_ledger, summarize_ledger
+from .ledger import (
+    DEFAULT_LEDGER,
+    migrate_ledger,
+    record_snapshot_to_ledger,
+    summarize_ledger,
+)
 from .pricing import position_size
 from .reconcile import (
     evidence_row,
@@ -37,7 +43,11 @@ def _load_input(path: Path | None, mode: str) -> dict[str, Any]:
     )
     assert path is not None
     loaded = json.loads(path.read_text(encoding="utf-8"))
-    require(isinstance(loaded, dict), "input JSON root must be an object", code="INVALID_JSON_ROOT")
+    require(
+        isinstance(loaded, dict),
+        "input JSON root must be an object",
+        code="INVALID_JSON_ROOT",
+    )
     return dict(loaded)
 
 
@@ -74,8 +84,11 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
     parser.add_argument("--from-ms", type=int)
     parser.add_argument("--to-ms", type=int)
     parser.add_argument("--limit", type=int, default=10)
-    parser.add_argument("--action", choices=["record", "stats"], default=None)
+    parser.add_argument(
+        "--action", choices=["record", "stats", "migrate"], default=None
+    )
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    parser.add_argument("--snapshot", type=Path, action="append", default=[])
     parser.add_argument("--corrects")
     parser.add_argument("--target", type=str, default=None)
     args = parser.parse_args(argv)
@@ -95,6 +108,18 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
             code="INVALID_CLI_ARGS",
         )
         action = args.action or ("record" if args.input is not None else "stats")
+        if action == "migrate":
+            require(
+                args.input is None,
+                "use --snapshot for migration",
+                code="INVALID_CLI_ARGS",
+            )
+            return migrate_ledger(args.ledger, args.snapshot, args.out)
+        require(
+            not args.snapshot and args.out is None,
+            "migration arguments require --action migrate",
+            code="INVALID_CLI_ARGS",
+        )
         if action == "record":
             snap = _load_input(args.input, "ledger record")
             return record_snapshot_to_ledger(snap, args.ledger, corrects=args.corrects)
@@ -108,7 +133,11 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
     req = _load_input(args.input, args.mode)
 
     if args.mode == "import-legacy":
-        require(args.save is not None, "import-legacy requires --save", code="INVALID_CLI_ARGS")
+        require(
+            args.save is not None,
+            "import-legacy requires --save",
+            code="INVALID_CLI_ARGS",
+        )
         assert args.save is not None
         publish(args.save, import_legacy(req))
         return {"legacy": True, "saved": str(args.save)}
@@ -211,9 +240,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
         code="INVALID_CLI_ARGS",
     )
     old = (
-        json.loads(args.baseline.read_text(encoding="utf-8"))
-        if args.baseline
-        else None
+        json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
     )
     out, state = review(req, old, fast=args.fast)
     if args.save:
@@ -231,6 +258,7 @@ def main(argv: list[str] | None = None) -> None:
         )
         sys.exit(1)
     except (
+        sqlite3.Error,
         ValueError,
         KeyError,
         TypeError,

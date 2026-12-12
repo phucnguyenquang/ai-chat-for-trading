@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import tempfile
+from collections import Counter
 from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
@@ -222,7 +223,65 @@ def _upsert(
     }
 
 
+def _performance(rows: list[dict[str, Any]], field: str) -> dict[str, Any]:
+    """Use unrounded signed R. Ties use stable setup identity, never JSONL order."""
+    values = [
+        (r, Decimal(r.get("exact_" + field, r["realized_" + field])))
+        for r in rows
+        if "realized_" + field in r
+    ]
+    if not values:
+        return {}
+    values.sort(
+        key=lambda v: (
+            v[0].get("exit_time") or 0,
+            str(v[0].get("id")),
+            str(v[0].get("revision")),
+            v[1],
+        )
+    )
+    profits = sum((v for _, v in values if v > 0), Decimal(0))
+    losses = sum((-v for _, v in values if v < 0), Decimal(0))
+    out: dict[str, Any] = {
+        "profit_factor": fmt(profits / losses, 2) if losses else None
+    }
+    ordered = [v for r, v in values if r.get("exit_time") is not None]
+    out["ordered_samples"] = len(ordered)
+    if ordered:
+        balance = peak = drawdown = Decimal(0)
+        streak = worst = 0
+        for gain in ordered:
+            balance += gain
+            peak = max(peak, balance)
+            drawdown = max(drawdown, peak - balance)
+            streak = streak + 1 if gain < 0 else 0
+            worst = max(streak, worst)
+        out.update(max_drawdown_R=fmt(drawdown, 2), max_losing_streak=worst)
+    return out
+
+
+def _wilson(wins: int, total: int) -> list[str]:
+    n = Decimal(total)
+    z = Decimal("1.96")
+    p = Decimal(wins) / n
+    divisor = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / divisor
+    radius = z * (p * (1 - p) / n + z * z / (4 * n * n)).sqrt() / divisor
+    return [
+        fmt(max(Decimal(0), center - radius), 4),
+        fmt(min(Decimal(1), center + radius), 4),
+    ]
+
+
 def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
+    items = sorted(
+        items,
+        key=lambda r: (
+            r.get("session_open", 0),
+            r.get("id", ""),
+            r.get("revision", ""),
+        ),
+    )
     triggered = [r for r in items if r.get("status") == "triggered"]
     filled = [r for r in triggered if r.get("fill_status") == "filled"]
     resolved = [
@@ -249,11 +308,24 @@ def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
         "filled": len(filled),
         "resolved": len(resolved),
         "wins": len(wins),
+        "unresolved": sum(r.get("terminal") is False for r in filled),
+        "ambiguous": sum(r.get("outcome") == "ambiguous_bar" for r in items),
+        "unfilled": sum(r.get("fill_status") == "unfilled" for r in items),
+        "unknown_fill": sum(
+            r.get("fill_status") not in ("filled", "unfilled") for r in triggered
+        ),
+        "excluded_filled": len(filled) - len(resolved),
+        "missing_net": len(resolved) - len(net_rs),
+        "cancellations": dict(
+            Counter(r["cancel_reason"] for r in triggered if r.get("cancel_reason"))
+        ),
     }
     for name, values in (("gross_R", gross_rs), ("net_R", net_rs)):
         out[name + "_samples"] = len(values)
     for field in ("mfe_R", "mae_R"):
-        excursions = [Decimal(r.get("exact_"+field,r[field])) for r in filled if field in r]
+        excursions = [
+            Decimal(r.get("exact_" + field, r[field])) for r in filled if field in r
+        ]
         out[field + "_samples"] = len(excursions)
         if excursions:
             out["avg_" + field] = fmt(sum(excursions, Decimal(0)) / len(excursions), 2)
@@ -262,14 +334,17 @@ def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     if triggered:
         out["fill_rate"] = fmt(Decimal(len(filled)) / len(triggered), 2)
     if resolved:
+        out["win_rate_95_wilson"] = _wilson(len(wins), len(resolved))
         out["win_rate"] = fmt(Decimal(len(wins)) / Decimal(len(resolved)), 2)
     if gross_rs:
         total_g = sum(gross_rs, Decimal(0))
         out["expectancy_gross_R"] = fmt(total_g / Decimal(len(gross_rs)), 2)
+        out["gross_performance"] = _performance(resolved, "gross_R")
         out["total_gross_R"] = fmt(total_g, 2)
     if net_rs:
         total_n = sum(net_rs, Decimal(0))
         out["expectancy_net_R"] = fmt(total_n / Decimal(len(net_rs)), 2)
+        out["net_performance"] = _performance(resolved, "net_R")
         out["total_net_R"] = fmt(total_n, 2)
     return out
 
@@ -303,7 +378,15 @@ def _summary(records: list[dict[str, Any]], ledger_path: Path) -> dict[str, Any]
     )
     records = [r for r in records if r.get("status") not in ("withdrawn", "superseded")]
     overall = _bucket_summary(records)
-    filled = [r for r in records if r.get("fill_status") == "filled"]
+    for key in ("setup_type", "spread_evidence"):
+        labels = sorted({r.get(key, "unspecified") for r in records})
+        if labels:
+            overall["by_" + key] = {
+                label: _bucket_summary(
+                    [r for r in records if r.get(key, "unspecified") == label]
+                )
+                for label in labels
+            }
     status_counts: dict[str, int] = {}
     for r in records:
         st = r.get("status", "unknown")
@@ -330,8 +413,6 @@ def _summary(records: list[dict[str, Any]], ledger_path: Path) -> dict[str, Any]
         **overall,
         **counts,
         "status_counts": status_counts,
-        "ambiguous": sum(1 for r in filled if r.get("outcome") == "ambiguous_bar"),
-        "unfilled": sum(1 for r in records if r.get("fill_status") == "unfilled"),
     }
     if by_direction:
         summary_out["by_direction"] = by_direction
@@ -339,4 +420,84 @@ def _summary(records: list[dict[str, Any]], ledger_path: Path) -> dict[str, Any]
         summary_out["by_killzone"] = by_killzone
     if by_alignment:
         summary_out["by_h1_alignment"] = by_alignment
+    if records:
+        summary_out["source"] = {
+            k: records[0].get(k, "legacy")
+            for k in ("feed", "symbol", "symbol_id", "provenance", "model")
+        }
     return summary_out
+
+
+def migrate_ledger(
+    source: Path, snapshots: list[Path], destination: Path | None = None
+) -> dict[str, Any]:
+    """Preview or publish a separate versioned ledger. Never update source rows in place."""
+    from .reconcile import import_legacy
+
+    require(source.is_file(), "missing migration source", code="MISSING_INPUT")
+    before = _load_ledger(source)
+
+    def identity(r: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(r[k] for k in ("feed", "symbol", "session_open", "id"))
+
+    keys = [identity(r) for r in before]
+    require(
+        len(keys) == len(set(keys)) and all("model" not in r for r in before),
+        "migration expects unique legacy rows",
+        code="LEDGER_CONFLICT",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp) / "regraded.jsonl"
+        for path in snapshots:
+            snapshot = json.loads(path.read_text(encoding="utf-8"))
+            if "kind" not in snapshot:
+                snapshot = import_legacy(snapshot)
+            record_snapshot_to_ledger(snapshot, work)
+        fresh = _load_ledger(work)
+        old = dict(zip(keys, before))
+        require(
+            all(
+                identity(r) in old and r["asof"] >= old[identity(r)]["asof"]
+                for r in fresh
+            )
+            and len({identity(r) for r in fresh}) == len(fresh),
+            "unmatched, ambiguous or older regrade",
+            code="LEDGER_CONFLICT",
+        )
+        changes: Counter[str] = Counter()
+        rows = []
+        for row in fresh:
+            original = old.pop(identity(row))
+            row["legacy_source"] = original
+            for key in ("status", "outcome", "realized_gross_R", "realized_net_R"):
+                if row.get(key) != original.get(key):
+                    changes[key] += 1
+            if "realized_gross_R" not in row:
+                changes["excluded_" + row.get("outcome", row["status"])] += 1
+            rows.append(row)
+        rows.extend(
+            {**r, "model": "legacy", "provenance": "legacy", "precision": "historical"}
+            for r in old.values()
+        )
+        report = {
+            "dry_run": destination is None,
+            "source_rows": len(before),
+            "output_rows": len(rows),
+            "legacy": len(old),
+            "regraded": len(fresh),
+            "changes": dict(changes),
+            "collisions": 0,
+        }
+        _save_ledger(work, rows)
+        require(_load_ledger(work) == rows, "failed migration verification")
+        if destination is not None:
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=destination.parent) as folder:
+                candidate = Path(folder) / "validated.jsonl"
+                _save_ledger(candidate, rows)
+                require(
+                    _load_ledger(candidate) == rows, "failed migration verification"
+                )
+                os.link(candidate, destination)
+            require(_load_ledger(destination) == rows, "failed output verification")
+        return report

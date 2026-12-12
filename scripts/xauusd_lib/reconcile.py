@@ -128,6 +128,8 @@ def validate(req: dict[str, Any]) -> None:
             "duplicate or empty setup id",
             code="INVALID_RULE_ID",
         )
+        require(isinstance(rule["id"],str) and isinstance(rule.get("setup_type","unspecified"),str),
+                "invalid setup label",code="INVALID_RULE_ID")
         ids.add(rule["id"])
         require(
             type(rule["after"]) is int and current <= rule["after"] < end,

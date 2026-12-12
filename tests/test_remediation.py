@@ -243,3 +243,70 @@ class ZoneTests(unittest.TestCase):
             z["zone"], report["plan_warnings"]["fixture"]["intervening_zones"]
         )
         self.assertTrue(any(v["reactions"] < v["touches"] for v in all_zones))
+
+
+class StatisticsTests(unittest.TestCase):
+    def test_precision_drawdown_and_ties(self):
+        from xauusd_lib.ledger import _bucket_summary
+
+        rows = [
+            {
+                "id": str(i),
+                "status": "triggered",
+                "fill_status": "filled",
+                "terminal": True,
+                "realized_gross_R": str(round(v, 2)),
+                "exact_gross_R": str(v),
+                "exit_time": i // 2,
+            }
+            for i, v in enumerate([2, -1, -1, 0.004, 0.004])
+        ]
+        result = _bucket_summary(rows)
+        self.assertEqual(result, _bucket_summary(rows[::-1]))
+        self.assertEqual(
+            result["gross_performance"],
+            {
+                "max_losing_streak": 2,
+                "max_drawdown_R": "2.00",
+                "profit_factor": "1.00",
+                "ordered_samples": 5,
+            },
+        )
+        self.assertEqual(result["wins"], 3)
+        self.assertEqual(result["total_gross_R"], "0.01")
+        self.assertEqual(result["missing_net"], 5)
+        self.assertIsNone(
+            _bucket_summary(rows[:1])["gross_performance"]["profit_factor"]
+        )
+        self.assertEqual(
+            _bucket_summary(rows[:1])["win_rate_95_wilson"], ["0.2065", "1.0000"]
+        )
+
+    def test_migration(self):
+        import json
+
+        from xauusd_lib.ledger import migrate_ledger
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "legacy"
+            snap = p.with_name("snapshot")
+            dest = p.with_name("v2")
+            s = x.review(request("08:46"))[1]
+            x.publish(snap, s)
+            old = {
+                "feed": s["feed"],
+                "symbol": s["symbol"],
+                "session_open": s["session"][1],
+                "id": "fixture",
+                "asof": s["asof"],
+                "status": "pending",
+            }
+            p.write_text(json.dumps(old) + "\n")
+            original = p.read_bytes()
+            self.assertEqual(migrate_ledger(p, [])["legacy"], 1)
+            self.assertEqual(migrate_ledger(p, [snap])["changes"]["status"], 1)
+            self.assertEqual(migrate_ledger(p, [snap], dest)["regraded"], 1)
+            self.assertEqual(json.loads(dest.read_text())["legacy_source"], old)
+            with self.assertRaises(FileExistsError):
+                migrate_ledger(p, [], dest)
+            self.assertEqual(original, p.read_bytes())
