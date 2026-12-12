@@ -44,6 +44,14 @@ def extract_quote(
     error = payload.get("error") or payload.get("errorCode")
     require(not error, f"broker quote error: {error}", code="QUOTE_ERROR")
     if "bid" in payload and "ask" in payload:
+        require(
+            not any(
+                isinstance(payload.get(key), (dict, list))
+                for key in ("prices", "quote", "spot", "data", "result")
+            ),
+            "ambiguous direct and nested quote",
+            code="QUOTE_ERROR",
+        )
         return dict(payload)
     matches = []
     for key in ("prices", "quote", "spot", "data", "result"):

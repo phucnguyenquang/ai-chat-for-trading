@@ -198,6 +198,9 @@ def _upsert(
             }
             if last["asof"] > record["asof"] or last == record:
                 continue
+            if "retirement" in last and record.get("retirement") != last["retirement"]:
+                # A stale branch cannot revive a setup after it was retired.
+                continue
             if last["asof"] == record["asof"] and last["evidence"] != evidence:
                 require(
                     corrects == last["evidence"],
@@ -205,6 +208,10 @@ def _upsert(
                     code="LEDGER_CONFLICT",
                     previous=last["evidence"],
                 )
+                record["correction_of"] = last["evidence"]
+            elif last.get("triggered_at") is not None and last.get(
+                "triggered_at"
+            ) != record.get("triggered_at"):
                 record["correction_of"] = last["evidence"]
             record["history"] = [
                 *previous.get("history", []),

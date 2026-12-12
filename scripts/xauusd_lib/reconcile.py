@@ -27,8 +27,11 @@ from .zones import detect_zones, display_zones
 
 
 def validate(req: dict[str, Any]) -> None:
-    require(type(req["asof"]) is int and all(type(v) is int for v in req["session"]),
-            "expected integer UTC cutoffs", code="INVALID_ASOF")
+    require(
+        type(req["asof"]) is int and all(type(v) is int for v in req["session"]),
+        "expected integer UTC cutoffs",
+        code="INVALID_ASOF",
+    )
     feed, symbol, digits = req["feed"], req["symbol"], req["digits"]
     require(
         feed and symbol and req["instrument"] == "XAUUSD",
@@ -40,9 +43,15 @@ def validate(req: dict[str, Any]) -> None:
         "invalid precision",
         code="PRECISION_ERROR",
     )
-    require(type(req.get("broker_verified",False)) is bool and
-            ("symbol_id" not in req or (type(req["symbol_id"]) is int and req["symbol_id"] > 0)),
-            "invalid broker verification metadata", code="INVALID_INSTRUMENT")
+    require(
+        type(req.get("broker_verified", False)) is bool
+        and (
+            "symbol_id" not in req
+            or (type(req["symbol_id"]) is int and req["symbol_id"] > 0)
+        ),
+        "invalid broker verification metadata",
+        code="INVALID_INSTRUMENT",
+    )
     price_format = req.get("price_format", "ctrader_int")
     require(
         price_format in PRICE_FORMATS,
@@ -60,8 +69,13 @@ def validate(req: dict[str, Any]) -> None:
             "fast_window must be boolean",
             code="INVALID_FAST_WINDOW",
         )
-    if "profile_step" in req and req["profile_step"] is not None and req["profile_step"] != "auto":
+    if (
+        "profile_step" in req
+        and req["profile_step"] is not None
+        and req["profile_step"] != "auto"
+    ):
         from .pricing import price as parse_px
+
         ps = parse_px(req["profile_step"])
         require(
             ps > 0 and ps == parse_px(fmt(ps, digits)),
@@ -79,7 +93,9 @@ def validate(req: dict[str, Any]) -> None:
         "unaligned session",
         code="UNALIGNED_SESSION",
     )
-    require(set(req["since"]) == set(PERIOD), "missing history start", code="MISSING_SINCE")
+    require(
+        set(req["since"]) == set(PERIOD), "missing history start", code="MISSING_SINCE"
+    )
     for p, start in req["since"].items():
         require(
             start % PERIOD[p] == 0 and start < req["asof"],
@@ -112,7 +128,13 @@ def validate(req: dict[str, Any]) -> None:
 
     if req.get("quote") is not None:
         normalize_quote(
-            extract_quote(req["quote"], req["symbol"], req.get("symbol_id"), req["feed"], req["digits"]),
+            extract_quote(
+                req["quote"],
+                req["symbol"],
+                req.get("symbol_id"),
+                req["feed"],
+                req["digits"],
+            ),
             digits,
             price_format,
             req["asof"],
@@ -128,8 +150,12 @@ def validate(req: dict[str, Any]) -> None:
             "duplicate or empty setup id",
             code="INVALID_RULE_ID",
         )
-        require(isinstance(rule["id"],str) and isinstance(rule.get("setup_type","unspecified"),str),
-                "invalid setup label",code="INVALID_RULE_ID")
+        require(
+            isinstance(rule["id"], str)
+            and isinstance(rule.get("setup_type", "unspecified"), str),
+            "invalid setup label",
+            code="INVALID_RULE_ID",
+        )
         ids.add(rule["id"])
         require(
             type(rule["after"]) is int and current <= rule["after"] < end,
@@ -149,7 +175,12 @@ def validate(req: dict[str, Any]) -> None:
             )
         if rule.get("blackout_windows") is not None:
             validate_blackouts(rule["blackout_windows"])
-        require(rule["steps"], "missing trigger steps", code="MISSING_STEPS", rule_id=rule["id"])
+        require(
+            rule["steps"],
+            "missing trigger steps",
+            code="MISSING_STEPS",
+            rule_id=rule["id"],
+        )
         validate_predicate(rule["invalid"], req, rule["after"])
         for idx, step in enumerate(rule["steps"]):
             validate_predicate(step, req, rule["after"])
@@ -164,9 +195,13 @@ def validate(req: dict[str, Any]) -> None:
                 validate_predicate(step["invalid"], req, rule["after"])
         if "plan" in rule:
             risk(rule["plan"], digits)
-            deadline=rule["plan"].get("entry_deadline")
+            deadline = rule["plan"].get("entry_deadline")
             if deadline is not None:
-                require(type(deadline) is int and rule["after"]<deadline<=end,"invalid entry deadline",code="INVALID_PLAN")
+                require(
+                    type(deadline) is int and rule["after"] < deadline <= end,
+                    "invalid entry deadline",
+                    code="INVALID_PLAN",
+                )
 
 
 def fetch_from(old: dict[str, Any], fast: bool = False) -> dict[str, int]:
@@ -194,14 +229,27 @@ def reconcile(
     old: dict[str, Any] | None = None,
     fast: bool = False,
 ) -> tuple[dict[str, Any], dict[str, list[int]]]:
-    require("kind" not in req and "version" not in req, "expected a raw request", code="INVALID_REQUEST")
+    require(
+        "kind" not in req and "version" not in req,
+        "expected a raw request",
+        code="INVALID_REQUEST",
+    )
     validate(req)
     starts = req["since"]
     price_format = req.get("price_format", "ctrader_int")
     use_fast = fast or bool(req.get("fast_window", False))
     if old is not None:
+        require(
+            not use_fast or not req.get("reconnected"),
+            "reconnect requires full refresh",
+            code="REBUILD_REQUIRED",
+        )
         for field in ("broker_verified", "symbol_id"):
-            require(req.get(field)==old.get(field), f"{field} changed: rebuild", code="REBUILD_REQUIRED")
+            require(
+                req.get(field) == old.get(field),
+                f"{field} changed: rebuild",
+                code="REBUILD_REQUIRED",
+            )
         for k in (
             "instrument",
             "feed",
@@ -266,7 +314,14 @@ def reconcile(
     for p, step in PERIOD.items():
         incoming: dict[int, dict[str, Any]] = {}
         for r in req["bars"][p]:
-            check_identity(r,req["symbol"],req.get("symbol_id"),req["feed"],req["digits"],"INVALID_INSTRUMENT")
+            check_identity(
+                r,
+                req["symbol"],
+                req.get("symbol_id"),
+                req["feed"],
+                req["digits"],
+                "INVALID_INSTRUMENT",
+            )
             t = r["timestamp"]
             require(
                 type(t) is int and t % step == 0,
@@ -334,42 +389,88 @@ def reconcile(
             period=p,
         )
     # Strip transient fast_window flag from saved state so fast and full snapshots remain identical.
-    base_state = {k: v for k, v in req.items() if k not in ("fast_window", "quote")}
+    base_state = {
+        k: v for k, v in req.items() if k not in ("fast_window", "quote", "reconnected")
+    }
     for internal in ("retired", "legacy", "spread_history"):
         base_state.pop(internal, None)
         if old and internal in old:
             base_state[internal] = old[internal]
-    return {**base_state, "bars": bars, "kind": "xauusd_snapshot", "version": 2}, changed
+    return {
+        **base_state,
+        "bars": bars,
+        "kind": "xauusd_snapshot",
+        "version": 2,
+    }, changed
 
 
 def validate_snapshot(s: dict[str, Any]) -> None:
-    require(s.get("kind") == "xauusd_snapshot" and s.get("version") == 2
-            and "quote" not in s and "fast_window" not in s,
-            "expected versioned snapshot, use import-legacy for old snapshots", code="INVALID_SNAPSHOT")
+    require(
+        s.get("kind") == "xauusd_snapshot"
+        and s.get("version") == 2
+        and "quote" not in s
+        and "fast_window" not in s,
+        "expected versioned snapshot, use import-legacy for old snapshots",
+        code="INVALID_SNAPSHOT",
+    )
     validate(s)
     # Canonical snapshot prices are always scaled integers, even on decimal feeds.
     raw = {k: v for k, v in s.items() if k not in ("kind", "version")}
     rebuilt, _ = reconcile({**raw, "price_format": "ctrader_int"})
-    require(rebuilt["bars"] == s["bars"], "snapshot contains unordered, duplicate or out-of-window bars",
-            code="INVALID_SNAPSHOT")
-    previous=-1
-    for q in s.get("spread_history",[]):
-        require(s.get("broker_verified") and not s.get("provisional") and not s.get("legacy")
-                and type(q["observed"]) is int and type(q["timestamp"]) is int
-                and previous<=q["observed"]<=s["asof"] and 0<=q["observed"]-q["timestamp"]<=60000
-                and is_market_open(s,q["observed"]) and Decimal(q["spread"])>=0,
-                "invalid historical spread evidence",code="INVALID_QUOTE")
-        previous=q["observed"]
+    require(
+        rebuilt["bars"] == s["bars"],
+        "snapshot contains unordered, duplicate or out-of-window bars",
+        code="INVALID_SNAPSHOT",
+    )
+    previous = -1
+    for q in s.get("spread_history", []):
+        require(
+            s.get("broker_verified")
+            and not s.get("provisional")
+            and not s.get("legacy")
+            and type(q["observed"]) is int
+            and type(q["timestamp"]) is int
+            and previous <= q["observed"] <= s["asof"]
+            and 0 <= q["observed"] - q["timestamp"] <= 60000
+            and is_market_open(s, q["observed"])
+            and Decimal(q["spread"]) >= 0,
+            "invalid historical spread evidence",
+            code="INVALID_QUOTE",
+        )
+        previous = q["observed"]
+    seen = list(s["rules"])
     for archived in s.get("retired", []):
         rule = archived["rule"]
-        require(type(archived["at"]) is int and s["session"][1] <= archived["at"] <= s["asof"]
-                and archived["reason"] in ("withdrawn", "superseded"), "invalid rule retirement")
-        validate({**s, "rules":[rule]})
+        require(rule not in seen, "duplicate archived revision", code="INVALID_RULE_ID")
+        seen.append(rule)
+        require(
+            type(archived["at"]) is int
+            and s["session"][1] <= archived["at"] <= s["asof"]
+            and archived["reason"] in ("withdrawn", "superseded"),
+            "invalid rule retirement",
+        )
+        validate({**s, "rules": [rule]})
+        require(
+            s["since"]["M_5"] <= rule["after"],
+            "missing archived M5 history",
+            code="INSUFFICIENT_HISTORY",
+        )
+    for rule in s["rules"]:
+        if "plan" in rule:
+            require(
+                s["since"]["M_5"] <= rule["after"],
+                "missing M5 grading history",
+                code="INSUFFICIENT_HISTORY",
+            )
     summary(s)
 
 
 def import_legacy(s: dict[str, Any]) -> dict[str, Any]:
-    require("kind" not in s and "version" not in s, "expected unversioned snapshot", code="INVALID_SNAPSHOT")
+    require(
+        "kind" not in s and "version" not in s,
+        "expected unversioned snapshot",
+        code="INVALID_SNAPSHOT",
+    )
     state = {**s, "kind": "xauusd_snapshot", "version": 2, "legacy": True}
     validate_snapshot(state)
     return state
@@ -379,7 +480,9 @@ def evidence_row(row: dict[str, Any], digits: int) -> list[Any]:
     return [row["timestamp"], *[fmt(Decimal(row[k]) / SCALE, digits) for k in FIELDS]]
 
 
-def _build_context(s: dict[str, Any], tr14_mean: str, index: BarIndex) -> dict[str, Any]:
+def _build_context(
+    s: dict[str, Any], tr14_mean: str, index: BarIndex
+) -> dict[str, Any]:
     ctx: dict[str, Any] = {
         "H1_EMA20": hourly_ema20(s),
         "session_M5_tick_weighted_VWAP_estimate": session_vwap(s),
@@ -416,7 +519,13 @@ def review(
     open_now = is_market_open(req)
     quote_summary = (
         normalize_quote(
-            extract_quote(req["quote"], req["symbol"], req.get("symbol_id"), req["feed"], req["digits"]),
+            extract_quote(
+                req["quote"],
+                req["symbol"],
+                req.get("symbol_id"),
+                req["feed"],
+                req["digits"],
+            ),
             req["digits"],
             price_format,
             req["asof"],
@@ -426,16 +535,22 @@ def review(
         else None
     )
     s, revisions = reconcile(req, old, fast=fast)
-    if old and old.get("legacy"):
-        s["legacy"] = True
     if quote_summary is not None:
-        quote_summary["broker_verified"] = bool(s.get("broker_verified") and not s.get("provisional") and not s.get("legacy"))
-        if quote_summary["broker_verified"] and quote_summary["freshness"]=="fresh":
-            history=list(s.get("spread_history",[]))
-            point={"observed":s["asof"],"timestamp":quote_summary["timestamp"],"spread":quote_summary["spread"]}
-            if not history or point!=history[-1]:
+        quote_summary["broker_verified"] = bool(
+            s.get("broker_verified")
+            and not s.get("provisional")
+            and not s.get("legacy")
+        )
+        if quote_summary["broker_verified"] and quote_summary["freshness"] == "fresh":
+            history = list(s.get("spread_history", []))
+            point = {
+                "observed": s["asof"],
+                "timestamp": quote_summary["timestamp"],
+                "spread": quote_summary["spread"],
+            }
+            if not history or point != history[-1]:
                 history.append(point)
-            s["spread_history"]=history
+            s["spread_history"] = history
     index = bar_index(s)
     metrics = summary(s, index)
     tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
@@ -447,12 +562,12 @@ def review(
         tick["quote"] = quote_summary
     tick["context"] = _build_context(s, metrics["M15_TR14_mean"], index)
     states = {r["id"]: events(s, r) for r in s["rules"]}
-    all_zones = detect_zones(s,metrics=metrics,limit=None)
-    zone_info = display_zones(all_zones,s["bars"]["M_5"][-1]["close"])
-    warnings = _compute_plan_warnings(s["rules"],all_zones["zones"])
+    all_zones = detect_zones(s, metrics=metrics, limit=None)
+    zone_info = display_zones(all_zones, s["bars"]["M_5"][-1]["close"])
+    warnings = _compute_plan_warnings(s["rules"], all_zones["zones"])
     if old is None:
         tick.update(metrics)
-        tick["zone_scoring_version"]=2
+        tick["zone_scoring_version"] = 2
         tick["zone_tolerance"] = zone_info["tolerance"]
         tick["zones"] = zone_info["zones"]
         tick["coverage"] = {
@@ -479,10 +594,10 @@ def review(
         }
         before = summary(old)
         tick.update({k: v for k, v in metrics.items() if before[k] != v})
-        previous_zones = detect_zones(old,metrics=before,limit=None)
-        old_zones=display_zones(previous_zones,old["bars"]["M_5"][-1]["close"])
-        if warnings!=_compute_plan_warnings(old["rules"],previous_zones["zones"]):
-            tick["plan_warnings"]=warnings
+        previous_zones = detect_zones(old, metrics=before, limit=None)
+        old_zones = display_zones(previous_zones, old["bars"]["M_5"][-1]["close"])
+        if warnings != _compute_plan_warnings(old["rules"], previous_zones["zones"]):
+            tick["plan_warnings"] = warnings
         if zone_info != old_zones:
             tick["zone_tolerance"] = zone_info["tolerance"]
             tick["zones"] = zone_info["zones"]
@@ -499,14 +614,20 @@ def review(
             tick["revised_opens"] = {p: v for p, v in revisions.items() if v}
         if quote_summary is not None:
             spread_checks = {
-                r["id"]: risk(r["plan"], s["digits"], quote_summary=quote_summary)["spread_ok"]
+                r["id"]: risk(r["plan"], s["digits"], quote_summary=quote_summary)[
+                    "spread_ok"
+                ]
                 for r in s["rules"]
                 if "plan" in r and r["plan"].get("max_spread") is not None
             }
             if spread_checks:
                 tick["spread_ok"] = spread_checks
-                tick["quote_ok"] = {key: ok and quote_summary["broker_verified"] and quote_summary.get("freshness") == "fresh"
-                                    for key, ok in spread_checks.items()}
+                tick["quote_ok"] = {
+                    key: ok
+                    and quote_summary["broker_verified"]
+                    and quote_summary.get("freshness") == "fresh"
+                    for key, ok in spread_checks.items()
+                }
     return tick, s
 
 
@@ -527,7 +648,8 @@ def register_rules(
         incoming_blackouts = blackouts_override
     else:
         require(
-            isinstance(reg_payload, dict) and isinstance(reg_payload.get("rules"), list),
+            isinstance(reg_payload, dict)
+            and isinstance(reg_payload.get("rules"), list),
             "register payload must be a rules list or object with 'rules'",
             code="INVALID_REGISTER",
         )
@@ -571,28 +693,39 @@ def register_rules(
     retired = list(snapshot.get("retired", []))
     for name, previous in existing_by_id.items():
         if active.get(name) != previous:
-            retired.append({"rule":previous, "at":asof,
-                            "reason":"superseded" if name in active else "withdrawn"})
-    require(all(row["rule"] not in merged_rules for row in retired),
-            "retired setup cannot be reactivated unchanged", code="INVALID_RULE_ID")
+            retired.append(
+                {
+                    "rule": previous,
+                    "at": asof,
+                    "reason": "superseded" if name in active else "withdrawn",
+                }
+            )
+    require(
+        all(row["rule"] not in merged_rules for row in retired),
+        "retired setup cannot be reactivated unchanged",
+        code="INVALID_RULE_ID",
+    )
     if retired:
         new_state["retired"] = retired
-    # Snapshots store canonical ctrader_int bars internally even when original feed was decimal.
-    validate_view = {**new_state, "price_format": "ctrader_int"}
     if incoming_blackouts is not None:
         requested = validate_blackouts(incoming_blackouts)
         existing = snapshot.get("blackout_windows", [])
         # Lookup uses first match, so retain historical ordering for overlapping windows.
-        past = [w if w in requested else {**w, "end": min(w["end"], asof)}
-                for w in existing if w in requested or w["start"] <= asof]
-        future = [{**w, "start": max(w["start"], asof + 1)} for w in requested
-                  if w not in existing and w["end"] > asof]
+        past = [
+            w if w in requested else {**w, "end": min(w["end"], asof)}
+            for w in existing
+            if w in requested or w["start"] <= asof
+        ]
+        future = [
+            {**w, "start": max(w["start"], asof + 1)}
+            for w in requested
+            if w not in existing and w["end"] > asof
+        ]
         new_state["blackout_windows"] = past + future
-        validate_view["blackout_windows"] = new_state["blackout_windows"]
 
-    validate(validate_view)
+    validate_snapshot(new_state)
 
-    zone_info = detect_zones(new_state,limit=None)
+    zone_info = detect_zones(new_state, limit=None)
     states = {r["id"]: events(new_state, r) for r in merged_rules}
     plans_out = {
         r["id"]: risk(r["plan"], new_state["digits"])

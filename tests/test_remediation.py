@@ -128,6 +128,8 @@ class RevisionTests(unittest.TestCase):
             )
             self.assertEqual(x.summarize_ledger(path)["corrected"], 1)
             self.assertEqual(x.record_snapshot_to_ledger(new, path)["upserted"], 0)
+            self.assertEqual(x.record_snapshot_to_ledger(changed, path)["upserted"], 0)
+            self.assertEqual(x.summarize_ledger(path)["superseded"], 1)
             x.record_snapshot_to_ledger(dict(new, provisional=True), path)
             self.assertEqual(len(x.summarize_ledger(path)["by_source"]), 2)
 
@@ -310,3 +312,99 @@ class StatisticsTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 migrate_ledger(p, [], dest)
             self.assertEqual(original, p.read_bytes())
+
+
+class SecondPass(unittest.TestCase):
+    def test_open_below_entry_before_immediate_activation(self):
+        from test_audit import replay
+
+        r = replay(
+            [(100, 100, 100, 100), (99, 101, 99, 99)],
+            entry=100,
+            stop=98,
+            targets=[101, 102],
+            weights=[0.5, 0.5],
+            breakeven_after_tp=1,
+            breakeven_timing="immediate",
+        )
+        self.assertTrue(r["breakeven_exit"])
+        self.assertEqual(r["realized_gross_R"], "0.25")
+
+    def test_prior_spread_and_reconnection(self):
+        from test_audit import replay
+        from test_xauusd import at
+
+        t = at(11, "08:05")
+        for age, expected in [(60000, "unfilled"), (60001, "filled")]:
+            context = {
+                "spread_history": [
+                    {"observed": t - 1, "timestamp": t - age, "spread": "0.5"}
+                ]
+            }
+            r = replay(
+                [(100, 100, 100, 100)],
+                context=context,
+                max_spread=0.2,
+                costs={"spread": 0.1},
+            )
+            self.assertEqual(r["fill_status"], expected)
+        _, base = x.review(request("08:15"))
+        with self.assertRaisesRegex(ValueError, "reconnect"):
+            x.review(dict(request("08:20"), reconnected=True), base, fast=True)
+
+    def test_randomized_mirrors_with_spread(self):
+        import random
+
+        from test_audit import replay
+
+        rng = random.Random(7007)
+        for _ in range(100):
+            # Long Bid 100 / Ask 101 mirrors short Bid 101 / Ask 102 around entry 101.
+            bars = [(100, 100, 100, 100)]
+            for i in range(5):
+                lo, hi = rng.randint(95, 100), rng.randint(101, 107)
+                bars.append((rng.randint(lo, hi), hi, lo, rng.randint(lo, hi)))
+            timing = rng.choice(["next_bar", "immediate"])
+            plan = {
+                "costs": {"spread": 1, "commission": 0.1},
+                "weights": [0.5, 0.5],
+                "breakeven_after_tp": 1,
+                "breakeven_timing": timing,
+            }
+            long = replay(bars, entry=101, stop=97, targets=[103, 105], **plan)
+            # replay's trigger is fixed at Bid 100, so translate mirrored short prices down one.
+            mirrored = [(200 - o, 200 - l, 200 - h, 200 - c) for o, h, l, c in bars]
+            short = replay(
+                mirrored,
+                direction="short",
+                entry=100,
+                stop=104,
+                targets=[98, 96],
+                **plan,
+            )
+            for key in (
+                "outcome",
+                "exit_reason",
+                "exact_gross_R",
+                "exact_net_R",
+                "mfe_R",
+                "mae_R",
+                "mae_R_bounds",
+                "mfe_R_bounds",
+            ):
+                self.assertEqual(long.get(key), short.get(key), key)
+
+    def test_reaction_count(self):
+        r = request("08:15")
+        start = r["session"][1]
+        for rows in r["bars"].values():
+            for bar in rows:
+                if bar["timestamp"] == start:
+                    bar["high"] = 395000000
+        s = x.review(r)[1]
+        spike = next(
+            z
+            for z in x.detect_zones(s, limit=None)["zones"]
+            if z["zone"] == ["3950.00", "3950.00"]
+        )
+        self.assertEqual((len(spike["periods"]), spike["reactions"]), (3, 1))

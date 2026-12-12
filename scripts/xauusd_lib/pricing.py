@@ -11,7 +11,9 @@ from .errors import require
 
 
 def price(x: Any) -> Decimal:
-    require(not isinstance(x, bool), "boolean is not a valid price", code="INVALID_PRICE")
+    require(
+        not isinstance(x, bool), "boolean is not a valid price", code="INVALID_PRICE"
+    )
     try:
         n = Decimal(str(x))
     except Exception as exc:
@@ -80,11 +82,21 @@ def normalize_quote(
 ) -> dict[str, Any]:
     require(isinstance(quote, dict), "quote must be an object", code="INVALID_QUOTE")
     if quote.get("errorCode") or quote.get("error"):
-        err_msg = quote.get("error") or quote.get("description") or quote.get("errorCode")
+        err_msg = (
+            quote.get("error") or quote.get("description") or quote.get("errorCode")
+        )
         require(False, f"broker quote error: {err_msg}", code="QUOTE_ERROR")
-    require("bid" in quote and "ask" in quote, "quote requires both bid and ask", code="QUOTE_ERROR")
+    require(
+        "bid" in quote and "ask" in quote,
+        "quote requires both bid and ask",
+        code="QUOTE_ERROR",
+    )
     q_fmt = quote.get("price_format", price_format)
-    require(q_fmt in ("ctrader_int", "decimal"), "invalid quote price_format", code="INVALID_QUOTE")
+    require(
+        q_fmt in ("ctrader_int", "decimal"),
+        "invalid quote price_format",
+        code="INVALID_QUOTE",
+    )
     bid_i = normalize_bar_price(quote["bid"], digits, q_fmt)
     ask_i = normalize_bar_price(quote["ask"], digits, q_fmt)
     require(ask_i >= bid_i, "ask must be >= bid", code="INVALID_QUOTE")
@@ -99,20 +111,35 @@ def normalize_quote(
     out["freshness"] = "unknown"
     if "timestamp" in quote and quote["timestamp"] is not None:
         ts = quote["timestamp"]
-        require(type(ts) is int and ts > 0, "invalid quote timestamp", code="INVALID_QUOTE")
+        require(
+            type(ts) is int and ts > 0, "invalid quote timestamp", code="INVALID_QUOTE"
+        )
         age = asof - ts
         out["timestamp"] = ts
         out["age_ms"] = age
-        out["freshness"] = ("future" if age < 0 else "closed" if not market_open
-                            else "stale" if age > stale_after_ms else "fresh")
+        out["freshness"] = (
+            "future"
+            if age < 0
+            else "closed"
+            if not market_open
+            else "stale"
+            if age > stale_after_ms
+            else "fresh"
+        )
         if market_open and age > stale_after_ms:
             out["stale"] = True
     return out
 
 
-def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None = None) -> dict[str, Any]:
+def risk(
+    plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None = None
+) -> dict[str, Any]:
     entry, stop = map(price, (plan["entry"], plan["stop"]))
-    require(plan["direction"] in ("long", "short"), "invalid plan direction", code="INVALID_PLAN")
+    require(
+        plan["direction"] in ("long", "short"),
+        "invalid plan direction",
+        code="INVALID_PLAN",
+    )
     sign = {"long": 1, "short": -1}[plan["direction"]]
     loss = sign * (entry - stop)
     require(
@@ -121,12 +148,22 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
         code="INVALID_PLAN",
     )
     targets = list(map(price, plan["targets"]))
-    require(all(v > 0 for v in [entry, stop, *targets]), "plan prices must be positive", code="INVALID_PLAN")
+    require(
+        all(v > 0 for v in [entry, stop, *targets]),
+        "plan prices must be positive",
+        code="INVALID_PLAN",
+    )
     require(loss > 0, "invalid protective stop", code="INVALID_PLAN")
     gains = [sign * (t - entry) for t in targets]
-    require(all(g > 0 for g in gains), "target on wrong side of entry", code="INVALID_PLAN")
+    require(
+        all(g > 0 for g in gains), "target on wrong side of entry", code="INVALID_PLAN"
+    )
     for x in [entry, stop, *targets]:
-        require(x == price(fmt(x, digits)), "plan exceeds symbol precision", code="PRECISION_ERROR")
+        require(
+            x == price(fmt(x, digits)),
+            "plan exceeds symbol precision",
+            code="PRECISION_ERROR",
+        )
     require(
         all(a < b for a, b in pairwise(gains)),
         "targets must progress away from entry",
@@ -147,17 +184,34 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
             code="INVALID_PLAN",
         )
         for x in (ez_low, ez_high):
-            require(x == price(fmt(x, digits)), "entry_zone exceeds symbol precision", code="PRECISION_ERROR")
+            require(
+                x == price(fmt(x, digits)),
+                "entry_zone exceeds symbol precision",
+                code="PRECISION_ERROR",
+            )
         if sign == 1:
-            require(ez_low > stop and ez_high < targets[0], "entry_zone conflicts with stop/target", code="INVALID_PLAN")
+            require(
+                ez_low > stop and ez_high < targets[0],
+                "entry_zone conflicts with stop/target",
+                code="INVALID_PLAN",
+            )
         else:
-            require(ez_high < stop and ez_low > targets[0], "entry_zone conflicts with stop/target", code="INVALID_PLAN")
+            require(
+                ez_high < stop and ez_low > targets[0],
+                "entry_zone conflicts with stop/target",
+                code="INVALID_PLAN",
+            )
 
     if "entry_mode" in plan and plan["entry_mode"] is not None:
-        require(plan["entry_mode"] in ENTRY_MODES, "invalid entry_mode", code="INVALID_PLAN")
+        require(
+            plan["entry_mode"] in ENTRY_MODES, "invalid entry_mode", code="INVALID_PLAN"
+        )
 
-    require(plan.get("breakeven_timing","next_bar") in ("next_bar","immediate"),
-            "unsupported breakeven timing",code="INVALID_PLAN")
+    require(
+        plan.get("breakeven_timing", "next_bar") in ("next_bar", "immediate"),
+        "unsupported breakeven timing",
+        code="INVALID_PLAN",
+    )
     weights: list[Decimal] | None = None
     if "weights" in plan and plan["weights"] is not None:
         raw_w = plan["weights"]
@@ -207,11 +261,19 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
 
     if "max_spread" in plan and plan["max_spread"] is not None:
         max_sp = price(plan["max_spread"])
-        require(max_sp >= 0 and max_sp == price(fmt(max_sp, digits)), "invalid max_spread", code="INVALID_PLAN")
+        require(
+            max_sp >= 0 and max_sp == price(fmt(max_sp, digits)),
+            "invalid max_spread",
+            code="INVALID_PLAN",
+        )
         out["max_spread"] = fmt(max_sp, digits)
         if quote_summary is not None:
             out["spread_ok"] = price(quote_summary["spread"]) <= max_sp
-            out["quote_ok"] = out["spread_ok"] and quote_summary.get("broker_verified", False) and quote_summary.get("freshness") == "fresh"
+            out["quote_ok"] = (
+                out["spread_ok"]
+                and quote_summary.get("broker_verified", False)
+                and quote_summary.get("freshness") == "fresh"
+            )
 
     return out
 
@@ -236,15 +298,27 @@ def intervening_zones(
 
 def position_size(req: dict[str, Any]) -> dict[str, Any]:
     digits = req["digits"]
-    require(type(digits) is int and 0 <= digits <= 5, "invalid precision", code="PRECISION_ERROR")
-    require(req["direction"] in ("long", "short"), "invalid direction", code="INVALID_SIZE")
+    require(
+        type(digits) is int and 0 <= digits <= 5,
+        "invalid precision",
+        code="PRECISION_ERROR",
+    )
+    require(
+        req["direction"] in ("long", "short"), "invalid direction", code="INVALID_SIZE"
+    )
     entry, stop = map(price, (req["entry"], req["stop"]))
     sign = {"long": 1, "short": -1}[req["direction"]]
     loss = sign * (entry - stop)
-    require(entry > 0 and stop > 0, "entry and stop must be positive", code="INVALID_PRICE")
+    require(
+        entry > 0 and stop > 0, "entry and stop must be positive", code="INVALID_PRICE"
+    )
     require(loss > 0, "invalid protective stop", code="INVALID_SIZE")
     for x in (entry, stop):
-        require(x == price(fmt(x, digits)), "price exceeds symbol precision", code="PRECISION_ERROR")
+        require(
+            x == price(fmt(x, digits)),
+            "price exceeds symbol precision",
+            code="PRECISION_ERROR",
+        )
     contract_size = price(req["contract_size"])
     lot_step = price(req["lot_step"])
     min_lot = price(req["min_lot"])
@@ -256,7 +330,11 @@ def position_size(req: dict[str, Any]) -> dict[str, Any]:
     )
     has_amount = req.get("risk_amount") is not None
     has_pct = req.get("balance") is not None or req.get("risk_pct") is not None
-    require(has_amount != has_pct, "provide either risk_amount or balance + risk_pct", code="INVALID_SIZE")
+    require(
+        has_amount != has_pct,
+        "provide either risk_amount or balance + risk_pct",
+        code="INVALID_SIZE",
+    )
     balance: Decimal | None = None
     if has_amount:
         risk_budget = price(req["risk_amount"])
@@ -269,7 +347,11 @@ def position_size(req: dict[str, Any]) -> dict[str, Any]:
         )
         balance = price(req["balance"])
         risk_pct = price(req["risk_pct"])
-        require(balance > 0 and 0 < risk_pct <= 100, "invalid balance or risk_pct", code="INVALID_SIZE")
+        require(
+            balance > 0 and 0 < risk_pct <= 100,
+            "invalid balance or risk_pct",
+            code="INVALID_SIZE",
+        )
         risk_budget = balance * risk_pct / Decimal(100)
     total_cost = (
         parse_costs(req["costs"], digits)

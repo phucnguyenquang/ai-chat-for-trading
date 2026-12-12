@@ -129,7 +129,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                     "type": "object",
                     "required": ["id", "after", "steps", "invalid"],
                     "properties": {
-                        "setup_type":{"type":"string"},
+                        "setup_type": {"type": "string"},
                         "id": {"type": "string", "minLength": 1},
                         "after": {"type": "integer"},
                         "expires_at": {"type": ["integer", "null"]},
@@ -151,12 +151,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                                     "minItems": 2,
                                     "maxItems": 2,
                                 },
-                                "entry_deadline":{"type":"integer"},
+                                "entry_deadline": {"type": "integer"},
                                 "entry_mode": {"enum": list(ENTRY_MODES)},
                                 "stop": {"type": ["string", "number"]},
                                 "targets": {"type": "array", "minItems": 1},
                                 "weights": {"type": "array", "minItems": 1},
-                                "breakeven_timing": {"enum":["next_bar","immediate"]},
+                                "breakeven_timing": {"enum": ["next_bar", "immediate"]},
                                 "breakeven_after_tp": {"type": "integer", "minimum": 1},
                                 "max_spread": {"type": ["string", "number"]},
                                 "costs": {"type": "object"},
@@ -216,9 +216,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "bars_files": {
                 "type": "object",
                 "required": list(PERIOD),
-                "properties": {
-                    p: {"type": ["string", "array"]} for p in PERIOD
-                },
+                "properties": {p: {"type": ["string", "array"]} for p in PERIOD},
             },
             "symbol_id": {"type": "integer"},
             "quote_file": {"type": "string"},
@@ -247,16 +245,49 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
-for mode in ("check","ingest"):
-    SCHEMAS[mode]["properties"].update(symbol_id={"type":"integer","minimum":1},
-                                        broker_verified={"type":"boolean"})
+for mode in ("check", "ingest"):
+    SCHEMAS[mode]["properties"].update(
+        reconnected={"type": "boolean"},
+        symbol_id={"type": "integer", "minimum": 1},
+        broker_verified={"type": "boolean"},
+    )
 
+rule_schema = SCHEMAS["check"]["properties"]["rules"]
+SCHEMAS["register"]["oneOf"][0] = rule_schema
+SCHEMAS["register"]["oneOf"][1]["properties"]["rules"] = rule_schema
+SCHEMAS["ingest"]["properties"]["rules"] = rule_schema
+SCHEMAS["update"] = SCHEMAS["check"]
 SCHEMAS["snapshot"] = {
     **SCHEMAS["check"],
     "title": "Canonical XAUUSD snapshot",
     "required": [*SCHEMAS["check"]["required"], "kind", "version"],
-    "properties": {**SCHEMAS["check"]["properties"], "kind": {"const": "xauusd_snapshot"},
-                   "version": {"const": 2}, "quote": False, "fast_window": False},
+    "properties": {
+        **SCHEMAS["check"]["properties"],
+        "kind": {"const": "xauusd_snapshot"},
+        "version": {"const": 2},
+        "legacy": {"type": "boolean"},
+        "retired": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["rule", "at", "reason"],
+                "properties": {
+                    "rule": rule_schema["items"],
+                    "at": {"type": "integer"},
+                    "reason": {"enum": ["withdrawn", "superseded"]},
+                },
+            },
+        },
+        "spread_history": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["timestamp", "observed", "spread"],
+            },
+        },
+        "quote": False,
+        "fast_window": False,
+    },
 }
 
 
