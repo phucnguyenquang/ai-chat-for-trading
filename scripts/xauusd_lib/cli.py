@@ -76,6 +76,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--action", choices=["record", "stats"], default=None)
     parser.add_argument("--ledger", type=Path, default=DEFAULT_LEDGER)
+    parser.add_argument("--corrects")
     parser.add_argument("--target", type=str, default=None)
     args = parser.parse_args(argv)
 
@@ -96,7 +97,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
         action = args.action or ("record" if args.input is not None else "stats")
         if action == "record":
             snap = _load_input(args.input, "ledger record")
-            return record_snapshot_to_ledger(snap, args.ledger)
+            return record_snapshot_to_ledger(snap, args.ledger, corrects=args.corrects)
         require(
             args.input is None,
             "ledger stats does not take a snapshot positional input",

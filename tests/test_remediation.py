@@ -66,7 +66,10 @@ class IdentityTests(unittest.TestCase):
 
         for age, allowed in [(60000, True), (60001, False), (-1, False)]:
             r["quote"] = {
-                "bid": 10000000, "ask": 10001000, "timestamp": r["asof"] - age, "symbolId": 7
+                "bid": 10000000,
+                "ask": 10001000,
+                "timestamp": r["asof"] - age,
+                "symbolId": 7,
             }
             self.assertEqual(eligible(), allowed)
         r["quote"]["timestamp"] = r["asof"]
@@ -101,3 +104,29 @@ class IdentityTests(unittest.TestCase):
             _parse_bar_timestamp({"time": "2026-12-11T08:00:00+07:00"}),
             x.parse_asof("2026-12-11T01:00:00Z"),
         )
+
+
+class RevisionTests(unittest.TestCase):
+    def test_preserve_and_correct(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "grades"
+            s = x.review(request("08:46"))[1]
+            x.record_snapshot_to_ledger(s, path)
+            evidence = json.loads(path.read_text())["evidence"]
+            changed = copy.deepcopy(s)
+            changed["bars"]["M_5"][-1]["high"] += 100000
+            with self.assertRaises(ValueError):
+                x.record_snapshot_to_ledger(changed, path)
+            x.record_snapshot_to_ledger(changed, path, corrects=evidence)
+            new = x.register_rules(changed, [dict(s["rules"][0], after=s["asof"])])[1]
+            x.record_snapshot_to_ledger(new, path)
+            self.assertEqual(
+                x.summarize_ledger(path)["status_counts"],
+                {"triggered": 1, "pending": 1},
+            )
+            self.assertEqual(x.summarize_ledger(path)["corrected"], 1)
+            self.assertEqual(x.record_snapshot_to_ledger(new, path)["upserted"], 0)
+            x.record_snapshot_to_ledger(dict(new, provisional=True), path)
+            self.assertEqual(len(x.summarize_ledger(path)["by_source"]), 2)

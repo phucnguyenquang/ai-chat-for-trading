@@ -330,6 +330,10 @@ def reconcile(
         )
     # Strip transient fast_window flag from saved state so fast and full snapshots remain identical.
     base_state = {k: v for k, v in req.items() if k not in ("fast_window", "quote")}
+    for internal in ("retired", "legacy", "spread_history"):
+        base_state.pop(internal, None)
+        if old and internal in old:
+            base_state[internal] = old[internal]
     return {**base_state, "bars": bars, "kind": "xauusd_snapshot", "version": 2}, changed
 
 
@@ -343,6 +347,11 @@ def validate_snapshot(s: dict[str, Any]) -> None:
     rebuilt, _ = reconcile({**raw, "price_format": "ctrader_int"})
     require(rebuilt["bars"] == s["bars"], "snapshot contains unordered, duplicate or out-of-window bars",
             code="INVALID_SNAPSHOT")
+    for archived in s.get("retired", []):
+        rule = archived["rule"]
+        require(type(archived["at"]) is int and s["session"][1] <= archived["at"] <= s["asof"]
+                and archived["reason"] in ("withdrawn", "superseded"), "invalid rule retirement")
+        validate({**s, "rules":[rule]})
     summary(s)
 
 
@@ -534,6 +543,16 @@ def register_rules(
         )
 
     new_state = {**snapshot, "rules": merged_rules}
+    active = {r["id"]: r for r in merged_rules}
+    retired = list(snapshot.get("retired", []))
+    for name, previous in existing_by_id.items():
+        if active.get(name) != previous:
+            retired.append({"rule":previous, "at":asof,
+                            "reason":"superseded" if name in active else "withdrawn"})
+    require(all(row["rule"] not in merged_rules for row in retired),
+            "retired setup cannot be reactivated unchanged", code="INVALID_RULE_ID")
+    if retired:
+        new_state["retired"] = retired
     # Snapshots store canonical ctrader_int bars internally even when original feed was decimal.
     validate_view = {**new_state, "price_format": "ctrader_int"}
     if incoming_blackouts is not None:

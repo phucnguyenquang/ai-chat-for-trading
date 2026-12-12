@@ -12,8 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from .constants import PERIOD
+from .errors import require
 from .indicators import hourly_ema20
-from .journal import grade_journal
+from .journal import digest, grade_journal
 from .pricing import fmt
 from .schedule import classify_killzone
 
@@ -71,6 +72,8 @@ def _save_ledger(ledger_path: Path, records: list[dict[str, Any]]) -> None:
 def record_snapshot_to_ledger(
     snapshot: dict[str, Any],
     ledger_path: Path = DEFAULT_LEDGER,
+    *,
+    corrects: str | None = None,
 ) -> dict[str, Any]:
     graded = grade_journal(snapshot)
 
@@ -81,33 +84,102 @@ def record_snapshot_to_ledger(
             session_close = a
             break
 
-    rules_by_id = {r["id"]: r for r in snapshot["rules"]}
+    rules_by_id = {
+        digest(r): r
+        for r in [*snapshot["rules"], *(v["rule"] for v in snapshot.get("retired", []))]
+    }
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     # SQLite supplies a crash-released, cross-process lock for the JSONL transaction.
     with closing(sqlite3.connect(str(ledger_path) + ".lock", timeout=30)) as lock:
         lock.execute("BEGIN IMMEDIATE")
-        return _upsert(snapshot, graded, current_open, session_close, rules_by_id, ledger_path)
+        return _upsert(
+            snapshot,
+            graded,
+            current_open,
+            session_close,
+            rules_by_id,
+            ledger_path,
+            corrects,
+        )
 
 
-def _upsert(snapshot: dict[str, Any], graded: dict[str, Any], current_open: int,
-            session_close: int, rules_by_id: dict[str, Any], ledger_path: Path) -> dict[str, Any]:
+def _upsert(
+    snapshot: dict[str, Any],
+    graded: dict[str, Any],
+    current_open: int,
+    session_close: int,
+    rules_by_id: dict[str, Any],
+    ledger_path: Path,
+    corrects: str | None,
+) -> dict[str, Any]:
     existing = _load_ledger(ledger_path)
-    by_key: dict[tuple[str, str, int, str], dict[str, Any]] = {
-        (r["feed"], r["symbol"], r["session_open"], r["id"]): r for r in existing
-    }
+
+    def key_for(row: dict[str, Any]) -> tuple[Any, ...]:
+        return tuple(
+            row.get(k)
+            for k in (
+                "feed",
+                "symbol",
+                "symbol_id",
+                "provenance",
+                "model",
+                "session_open",
+                "id",
+                "revision",
+            )
+        )
+
+    by_key = {key_for(r): r for r in existing}
+    require(
+        len(by_key) == len(existing), "duplicate ledger keys", code="LEDGER_CONFLICT"
+    )
+    evidence = digest(
+        {
+            k: snapshot.get(k)
+            for k in (
+                "bars",
+                "spread_history",
+                "blackout_windows",
+                "session",
+                "breaks",
+                "digits",
+            )
+        }
+    )
+    provenance = (
+        "legacy"
+        if snapshot.get("legacy")
+        else "provisional"
+        if snapshot.get("provisional")
+        else "broker"
+        if snapshot.get("broker_verified")
+        else "unknown"
+    )
 
     upserted = 0
     for item in graded["setups"]:
-        rule = rules_by_id[item["id"]]
+        rule = rules_by_id[item["revision"]]
         ref_ts = item.get("triggered_at") or rule["after"]
         kz = classify_killzone(ref_ts, current_open, session_close) or "unknown"
         direction = item.get("direction") or rule.get("plan", {}).get("direction")
-        completed = [r for r in snapshot["bars"]["H_1"] if r["timestamp"] + PERIOD["H_1"] <= ref_ts]
-        ema_info = hourly_ema20({"digits": snapshot["digits"], "bars": {"H_1": completed}})
+        completed = [
+            r
+            for r in snapshot["bars"]["H_1"]
+            if r["timestamp"] + PERIOD["H_1"] <= ref_ts
+        ]
+        ema_info = hourly_ema20(
+            {"digits": snapshot["digits"], "bars": {"H_1": completed}}
+        )
         record: dict[str, Any] = {
             "feed": snapshot["feed"],
             "symbol": snapshot["symbol"],
             "session_open": current_open,
+            "symbol_id": snapshot.get("symbol_id"),
+            "provenance": provenance,
+            "model": "v2",
+            "evidence": evidence,
+            "activation": rule["after"],
+            "setup_type": rule.get("setup_type", "unspecified"),
             "asof": snapshot["asof"],
             "h1_alignment": _h1_alignment(direction, ema_info),
             "killzone": kz,
@@ -115,14 +187,34 @@ def _upsert(snapshot: dict[str, Any], graded: dict[str, Any], current_open: int,
         }
         if direction is not None:
             record["direction"] = direction
-        key = (record["feed"], record["symbol"], record["session_open"], record["id"])
-        if key in by_key and by_key[key]["asof"] > record["asof"]:
-            continue
+        key = key_for(record)
+        if key in by_key:
+            previous = by_key[key]
+            last = {
+                k: v
+                for k, v in previous.items()
+                if k not in ("history", "correction_of")
+            }
+            if last["asof"] > record["asof"] or last == record:
+                continue
+            if last["asof"] == record["asof"] and last["evidence"] != evidence:
+                require(
+                    corrects == last["evidence"],
+                    "link equal-cutoff correction with --corrects",
+                    code="LEDGER_CONFLICT",
+                    previous=last["evidence"],
+                )
+                record["correction_of"] = last["evidence"]
+            record["history"] = [
+                *previous.get("history", []),
+                {k: v for k, v in previous.items() if k != "history"},
+            ]
         by_key[key] = record
         upserted += 1
 
     ordered = sorted(by_key.values(), key=lambda r: (r["session_open"], r["id"]))
-    _save_ledger(ledger_path, ordered)
+    if upserted:
+        _save_ledger(ledger_path, ordered)
     return {
         "ledger": str(ledger_path),
         "upserted": upserted,
@@ -133,15 +225,21 @@ def _upsert(snapshot: dict[str, Any], graded: dict[str, Any], current_open: int,
 def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
     triggered = [r for r in items if r.get("status") == "triggered"]
     filled = [r for r in triggered if r.get("fill_status") == "filled"]
-    resolved = [r for r in filled if r.get("terminal", True) and "realized_gross_R" in r]
-    wins = [r for r in resolved if Decimal(r["realized_gross_R"]) > 0]
+    resolved = [
+        r for r in filled if r.get("terminal", True) and "realized_gross_R" in r
+    ]
+    wins = [
+        r
+        for r in resolved
+        if Decimal(r.get("exact_gross_R", r["realized_gross_R"])) > 0
+    ]
     gross_rs = [
-        Decimal(r["realized_gross_R"])
+        Decimal(r.get("exact_gross_R", r["realized_gross_R"]))
         for r in resolved
         if "realized_gross_R" in r
     ]
     net_rs = [
-        Decimal(r["realized_net_R"])
+        Decimal(r.get("exact_net_R", r["realized_net_R"]))
         for r in resolved
         if "realized_net_R" in r
     ]
@@ -178,6 +276,32 @@ def _bucket_summary(items: list[dict[str, Any]]) -> dict[str, Any]:
 
 def summarize_ledger(ledger_path: Path = DEFAULT_LEDGER) -> dict[str, Any]:
     records = _load_ledger(ledger_path)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for r in records:
+        label = json.dumps(
+            [r.get(k) for k in ("feed", "symbol", "symbol_id", "provenance", "model")],
+            separators=(",", ":"),
+        )
+        groups.setdefault(label, []).append(r)
+    if len(groups) > 1:
+        return {
+            "ledger": str(ledger_path),
+            "by_source": {
+                k: _summary(v, ledger_path) for k, v in sorted(groups.items())
+            },
+        }
+    return _summary(records, ledger_path)
+
+
+def _summary(records: list[dict[str, Any]], ledger_path: Path) -> dict[str, Any]:
+    counts = {
+        reason: sum(r.get("retirement") == reason for r in records)
+        for reason in ("withdrawn", "superseded")
+    }
+    counts["corrected"] = sum(
+        any(p.get("correction_of") for p in [r, *r.get("history", [])]) for r in records
+    )
+    records = [r for r in records if r.get("status") not in ("withdrawn", "superseded")]
     overall = _bucket_summary(records)
     filled = [r for r in records if r.get("fill_status") == "filled"]
     status_counts: dict[str, int] = {}
@@ -204,6 +328,7 @@ def summarize_ledger(ledger_path: Path = DEFAULT_LEDGER) -> dict[str, Any]:
     summary_out: dict[str, Any] = {
         "ledger": str(ledger_path),
         **overall,
+        **counts,
         "status_counts": status_counts,
         "ambiguous": sum(1 for r in filled if r.get("outcome") == "ambiguous_bar"),
         "unfilled": sum(1 for r in records if r.get("fill_status") == "unfilled"),

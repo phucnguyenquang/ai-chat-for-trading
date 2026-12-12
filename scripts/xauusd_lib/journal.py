@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from decimal import Decimal
 from typing import Any
 
@@ -36,7 +38,28 @@ def _fill_price(
 
 def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
     validate_snapshot(s)
-    return _grade(s)
+    report = _grade(s)
+    for rule, item in zip(s["rules"],report["setups"]):
+        item["revision"] = digest(rule)
+    for retired in s.get("retired",[]):
+        rule = retired["rule"]
+        cutoff = retired["at"]
+        visible = {p:[b for b in rows if b["timestamp"]+PERIOD[p]<=cutoff] for p,rows in s["bars"].items()}
+        frozen = {**s, "rules":[rule], "asof":cutoff, "bars":visible}
+        item = _grade(frozen)["setups"][0]
+        if item.get("fill_status") == "filled":
+            item = _grade({**s,"rules":[rule]})["setups"][0]
+        elif item["status"]=="pending":
+            item["status"] = retired["reason"]
+        elif item.get("outcome")=="unfilled":
+            item.update(outcome="unfilled_invalidated",cancelled_unfilled=True,cancel_reason=retired["reason"])
+        item.update(revision=digest(rule),retired_at=cutoff,retirement=retired["reason"])
+        report["setups"].append(item)
+    return report
+
+
+def digest(obj: Any) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",",":"),allow_nan=False).encode()).hexdigest()
 
 
 def _grade(s: dict[str, Any]) -> dict[str, Any]:
@@ -280,9 +303,11 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
             )
             if filled and terminal and outcome != "ambiguous_bar" and not unweighted_partial_stop:
                 realized_gross_r = realized_gross_gain / loss_dec
+                entry["exact_gross_R"] = str(realized_gross_r)
                 entry["realized_gross_R"] = fmt(realized_gross_r, 2)
                 if costs_obj is not None:
                     realized_net_r = (realized_gross_gain - extra_cost) / net_loss_dec
+                    entry["exact_net_R"] = str(realized_net_r)
                     entry["realized_net_R"] = fmt(realized_net_r, 2)
 
         results.append(entry)
