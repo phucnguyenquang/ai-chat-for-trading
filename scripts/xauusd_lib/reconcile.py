@@ -23,7 +23,7 @@ from .indicators import (
 )
 from .pricing import fmt, intervening_zones, normalize_bar_price, normalize_quote, risk
 from .rules import events, validate_blackouts, validate_predicate
-from .zones import detect_zones
+from .zones import detect_zones, display_zones
 
 
 def validate(req: dict[str, Any]) -> None:
@@ -445,9 +445,12 @@ def review(
         tick["quote"] = quote_summary
     tick["context"] = _build_context(s, metrics["M15_TR14_mean"], index)
     states = {r["id"]: events(s, r) for r in s["rules"]}
-    zone_info = detect_zones(s, metrics=metrics)
+    all_zones = detect_zones(s,metrics=metrics,limit=None)
+    zone_info = display_zones(all_zones,s["bars"]["M_5"][-1]["close"])
+    warnings = _compute_plan_warnings(s["rules"],all_zones["zones"])
     if old is None:
         tick.update(metrics)
+        tick["zone_scoring_version"]=2
         tick["zone_tolerance"] = zone_info["tolerance"]
         tick["zones"] = zone_info["zones"]
         tick["coverage"] = {
@@ -465,7 +468,6 @@ def review(
             for r in s["rules"]
             if "plan" in r
         }
-        warnings = _compute_plan_warnings(s["rules"], zone_info["zones"])
         if warnings:
             tick["plan_warnings"] = warnings
     else:
@@ -475,7 +477,10 @@ def review(
         }
         before = summary(old)
         tick.update({k: v for k, v in metrics.items() if before[k] != v})
-        old_zones = detect_zones(old, metrics=before)
+        previous_zones = detect_zones(old,metrics=before,limit=None)
+        old_zones=display_zones(previous_zones,old["bars"]["M_5"][-1]["close"])
+        if warnings!=_compute_plan_warnings(old["rules"],previous_zones["zones"]):
+            tick["plan_warnings"]=warnings
         if zone_info != old_zones:
             tick["zone_tolerance"] = zone_info["tolerance"]
             tick["zones"] = zone_info["zones"]
@@ -585,7 +590,7 @@ def register_rules(
 
     validate(validate_view)
 
-    zone_info = detect_zones(new_state)
+    zone_info = detect_zones(new_state,limit=None)
     states = {r["id"]: events(new_state, r) for r in merged_rules}
     plans_out = {
         r["id"]: risk(r["plan"], new_state["digits"])

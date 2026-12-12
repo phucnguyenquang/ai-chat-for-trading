@@ -220,3 +220,26 @@ class EligibilityTests(unittest.TestCase):
             replay(candles, context=context, **plan)["fill_status"], "unknown"
         )
         self.assertEqual(replay(candles, context=context)["fill_status"], "filled")
+
+
+class ZoneTests(unittest.TestCase):
+    def test_hidden_barrier(self):
+        from decimal import Decimal
+
+        pkt, s = x.review(request("09:51"))
+        all_zones = x.detect_zones(s, limit=None)["zones"]
+        self.assertEqual(len(all_zones), 28)
+        z = next(v for v in all_zones if v not in pkt["zones"])
+        lo, hi = map(Decimal, z["zone"])
+        plan = {
+            "direction": "long",
+            "entry": str(lo - Decimal("0.01")),
+            "stop": str(lo - 1),
+            "targets": [str(hi + Decimal("0.01"))],
+        }
+        r = dict(s["rules"][0], plan=plan, after=s["asof"])
+        report, _ = x.register_rules(s, [r])
+        self.assertIn(
+            z["zone"], report["plan_warnings"]["fixture"]["intervening_zones"]
+        )
+        self.assertTrue(any(v["reactions"] < v["touches"] for v in all_zones))

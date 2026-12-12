@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
+from itertools import pairwise
 from typing import Any
 
-from .constants import PERIOD_WEIGHTS, SCALE
+from .constants import PERIOD, PERIOD_WEIGHTS, SCALE
 from .indicators import summary
 from .pricing import fmt
 
@@ -13,7 +14,7 @@ from .pricing import fmt
 def detect_zones(
     s: dict[str, Any],
     tr14_mean: str | None = None,
-    limit: int = 10,
+    limit: int | None = 10,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if metrics is None:
@@ -54,7 +55,9 @@ def detect_zones(
     if prior_ext is not None:
         for side_key, tag in (("high", "pdh"), ("low", "pdl")):
             px_str, p_name, ts = prior_ext[side_key]
-            anchor_points.append((int(Decimal(px_str) * SCALE), side_key, p_name, ts, tag))
+            anchor_points.append(
+                (int(Decimal(px_str) * SCALE), side_key, p_name, ts, tag)
+            )
     pdc = prior_ext.get("close") if prior_ext else None
     if pdc is not None:
         px_str, p_name, ts = pdc
@@ -63,7 +66,9 @@ def detect_zones(
     if cur_ext is not None:
         for side_key, tag in (("high", "session_high"), ("low", "session_low")):
             px_str, p_name, ts = cur_ext[side_key]
-            anchor_points.append((int(Decimal(px_str) * SCALE), side_key, p_name, ts, tag))
+            anchor_points.append(
+                (int(Decimal(px_str) * SCALE), side_key, p_name, ts, tag)
+            )
 
     standalone_anchors: list[tuple[int, str, str, int, str]] = []
     for px_i, side, p_name, ts, tag in anchor_points:
@@ -100,6 +105,7 @@ def detect_zones(
                     "high": px,
                     "sides": {side},
                     "periods": {p},
+                    "observations": [(ts, p, side)],
                     "touches": 1,
                     "score": PERIOD_WEIGHTS[p] + 3 * len(tags),
                     "anchors": set(tags),
@@ -111,6 +117,7 @@ def detect_zones(
             best["low"] = min(best["low"], px)
             best["high"] = max(best["high"], px)
             best["sides"].add(side)
+            best["observations"].append((ts, p, side))
             best["periods"].add(p)
             best["touches"] += 1
             best["score"] += PERIOD_WEIGHTS[p] + 3 * len(tags)
@@ -137,11 +144,13 @@ def detect_zones(
             if side in ("high", "low"):
                 best["sides"].add(side)
                 best["touches"] += 1
+                best["observations"].append((ts, p_name, side))
                 best["periods"].add(p_name)
                 best["latest_open"] = max(best["latest_open"], ts)
             best["anchors"].add(tag)
             best["score"] += 3
         elif side in ("high", "low"):
+            observations: list[tuple[int,str,str]] = []
             touched_periods: set[str] = set()
             latest_ts = ts
             first_ts = ts
@@ -153,6 +162,7 @@ def detect_zones(
                     if r["timestamp"] >= min_ts and r[side] == px_i
                 ]
                 if matching:
+                    observations.extend((t, tf, side) for t in matching)
                     touched_periods.add(tf)
                     first_ts = min(first_ts, min(matching))
                     latest_ts = max(latest_ts, max(matching))
@@ -162,6 +172,7 @@ def detect_zones(
                         "low": px_i,
                         "high": px_i,
                         "sides": {side},
+                        "observations": observations,
                         "periods": touched_periods,
                         "touches": len(touched_periods),
                         "score": sum(PERIOD_WEIGHTS[tf] for tf in touched_periods) + 3,
@@ -171,20 +182,43 @@ def detect_zones(
                     }
                 )
 
-    candidates = [
-        c for c in clusters if c["touches"] >= 2 or "H_1" in c["periods"]
-    ]
+    candidates = [c for c in clusters if c["touches"] >= 2 or "H_1" in c["periods"]]
     ref_close = s["bars"]["M_5"][-1]["close"]
-    if len(candidates) > limit:
-        candidates.sort(
-            key=lambda c: (
-                abs((c["low"] + c["high"]) // 2 - ref_close),
-                -c["score"],
-                -c["touches"],
-                0 if "H_1" in c["periods"] else 1 if "M_15" in c["periods"] else 2,
-            )
+    index = {p: {r["timestamp"]: r for r in rows} for p, rows in s["bars"].items()}
+    for c in candidates:
+        # Count the finest independent bars first. A coarse bar cannot bridge two retests.
+        reactions: list[tuple[int, str, str]] = []
+        for ts, tf, side in sorted(
+            c["observations"], key=lambda v: (PERIOD[v[1]], v[0], v[2])
+        ):
+            if not any(ts <= u < ts + PERIOD[tf] for u, _, _ in reactions):
+                reactions.append((ts, tf, side))
+        reactions.sort()
+        c["reactions"] = len(reactions)
+        c["score"] = (
+            sum(PERIOD_WEIGHTS[tf] for _, tf, _ in reactions)
+            + sum(PERIOD_WEIGHTS[tf] for tf in c["periods"] - {v[1] for v in reactions})
+            + 3 * len(c["anchors"])
         )
-        candidates = candidates[:limit]
+        c["flipped"] = False
+        for (a, ta, sa), (b, tb, sb) in pairwise(reactions):
+            if sa == sb:
+                continue
+
+            def beyond(
+                close: int, side: str = sb, lo: int = c["low"], hi: int = c["high"]
+            ) -> bool:
+                return close > hi if side == "low" else close < lo
+
+            if beyond(index[tb][b]["close"]) and any(
+                a + PERIOD[ta] <= bar["timestamp"] < b and beyond(bar["close"])
+                for bar in s["bars"]["M_5"]
+            ):
+                c["flipped"] = True
+        latest, tf, side = reactions[-1]
+        r = index[tf][latest]
+        c["latest_open"] = latest
+        c["reaction_size"] = fmt(Decimal(abs(r[side] - r["close"])) / SCALE, digits)
     candidates.sort(key=lambda c: (-(c["low"] + c["high"]), -c["score"], -c["touches"]))
 
     formatted: list[dict[str, Any]] = []
@@ -198,9 +232,9 @@ def detect_zones(
 
         if c["low"] <= ref_close <= c["high"]:
             state = "testing"
-        elif len(c["sides"]) == 2:
+        elif c["flipped"]:
             state = "flipped"
-        elif c["touches"] >= 3:
+        elif c["reactions"] >= 2:
             state = "multi_test"
         else:
             state = "fresh"
@@ -214,6 +248,8 @@ def detect_zones(
             "state": state,
             "sides": sorted(c["sides"]),
             "touches": c["touches"],
+            "reactions": c["reactions"],
+            "reaction_size": c["reaction_size"],
             "score": c["score"],
             "periods": [p for p in ("H_1", "M_15", "M_5") if p in c["periods"]],
             "latest_open": c["latest_open"],
@@ -221,4 +257,25 @@ def detect_zones(
         if c["anchors"]:
             item["anchors"] = sorted(c["anchors"])
         formatted.append(item)
-    return {"tolerance": fmt(tol_dec, digits), "zones": formatted}
+    result = {"tolerance": fmt(tol_dec, digits), "zones": formatted}
+    return display_zones(result, ref_close, limit) if limit is not None else result
+
+
+def display_zones(
+    result: dict[str, Any], ref_close: int, limit: int = 10
+) -> dict[str, Any]:
+    zones = result["zones"]
+    if len(zones) <= limit:
+        return result
+
+    def rank(z: dict[str, Any]) -> tuple[int, int, int, int]:
+        lo, hi = [int(Decimal(px) * SCALE) for px in z["zone"]]
+        return (
+            abs((lo + hi) // 2 - ref_close),
+            -z["score"],
+            -z["reactions"],
+            -max(PERIOD_WEIGHTS[p] for p in z["periods"]),
+        )
+
+    selected = set(sorted(range(len(zones)), key=lambda i: rank(zones[i]))[:limit])
+    return {**result, "zones": [z for i, z in enumerate(zones) if i in selected]}
