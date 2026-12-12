@@ -7,6 +7,7 @@ from typing import Any
 
 from .constants import PERIOD, SCALE
 from .pricing import fmt, parse_costs, price, risk
+from .reconcile import validate_snapshot
 from .rules import events
 
 
@@ -34,6 +35,11 @@ def _fill_price(
 
 
 def grade_journal(s: dict[str, Any]) -> dict[str, Any]:
+    validate_snapshot(s)
+    return _grade(s)
+
+
+def _grade(s: dict[str, Any]) -> dict[str, Any]:
     digits = s["digits"]
     m5_bars = s["bars"]["M_5"]
     results: list[dict[str, Any]] = []

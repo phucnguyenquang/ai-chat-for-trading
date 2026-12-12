@@ -15,7 +15,14 @@ from .io_utils import publish, write_atomic
 from .journal import grade_journal
 from .ledger import DEFAULT_LEDGER, record_snapshot_to_ledger, summarize_ledger
 from .pricing import position_size
-from .reconcile import evidence_row, fetch_from, register_rules, review
+from .reconcile import (
+    evidence_row,
+    fetch_from,
+    import_legacy,
+    register_rules,
+    review,
+    validate_snapshot,
+)
 from .schedule import build_schedule
 from .schema import get_schema
 from .zones import detect_zones
@@ -41,6 +48,7 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
     parser.add_argument(
         "mode",
         choices=[
+            "import-legacy",
             "check",
             "update",
             "window",
@@ -98,6 +106,13 @@ def run_cli(argv: list[str] | None = None) -> dict[str, Any] | list[Any]:
 
     req = _load_input(args.input, args.mode)
 
+    if args.mode == "import-legacy":
+        require(args.save is not None, "import-legacy requires --save", code="INVALID_CLI_ARGS")
+        assert args.save is not None
+        publish(args.save, import_legacy(req))
+        return {"legacy": True, "saved": str(args.save)}
+    if args.mode in ("zones", "evidence"):
+        validate_snapshot(req)
     if args.mode == "register":
         require(
             args.rules is not None and args.save is not None and not args.baseline,

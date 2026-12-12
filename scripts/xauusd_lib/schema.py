@@ -244,6 +244,15 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+SCHEMAS["snapshot"] = {
+    **SCHEMAS["check"],
+    "title": "Canonical XAUUSD snapshot",
+    "required": [*SCHEMAS["check"]["required"], "kind", "version"],
+    "properties": {**SCHEMAS["check"]["properties"], "kind": {"const": "xauusd_snapshot"},
+                   "version": {"const": 2}, "quote": False, "fast_window": False},
+}
+
+
 def get_schema(mode: str | None = None) -> dict[str, Any]:
     if mode is None:
         return SCHEMAS

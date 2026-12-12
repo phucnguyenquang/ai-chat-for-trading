@@ -26,6 +26,8 @@ from .zones import detect_zones
 
 
 def validate(req: dict[str, Any]) -> None:
+    require(type(req["asof"]) is int and all(type(v) is int for v in req["session"]),
+            "expected integer UTC cutoffs", code="INVALID_ASOF")
     feed, symbol, digits = req["feed"], req["symbol"], req["digits"]
     require(
         feed and symbol and req["instrument"] == "XAUUSD",
@@ -124,7 +126,7 @@ def validate(req: dict[str, Any]) -> None:
         )
         ids.add(rule["id"])
         require(
-            current <= rule["after"] < end,
+            type(rule["after"]) is int and current <= rule["after"] < end,
             "invalid setup activation",
             code="INVALID_ACTIVATION",
             rule_id=rule["id"],
@@ -164,6 +166,7 @@ def fetch_from(old: dict[str, Any], fast: bool = False) -> dict[str, int]:
     When fast=True, skips re-fetching historical 20-day comparison_sessions M_15
     bars already verified and cached inside the baseline snapshot (~93% fewer M_15 bars).
     """
+    validate_snapshot(old)
     prior = old["session"][0]
     m15 = PERIOD["M_15"]
     m15_start = min(prior, old["bars"]["M_15"][-15]["timestamp"])
@@ -182,6 +185,7 @@ def reconcile(
     old: dict[str, Any] | None = None,
     fast: bool = False,
 ) -> tuple[dict[str, Any], dict[str, list[int]]]:
+    require("kind" not in req and "version" not in req, "expected a raw request", code="INVALID_REQUEST")
     validate(req)
     starts = req["since"]
     price_format = req.get("price_format", "ctrader_int")
@@ -319,7 +323,27 @@ def reconcile(
         )
     # Strip transient fast_window flag from saved state so fast and full snapshots remain identical.
     base_state = {k: v for k, v in req.items() if k not in ("fast_window", "quote")}
-    return {**base_state, "bars": bars}, changed
+    return {**base_state, "bars": bars, "kind": "xauusd_snapshot", "version": 2}, changed
+
+
+def validate_snapshot(s: dict[str, Any]) -> None:
+    require(s.get("kind") == "xauusd_snapshot" and s.get("version") == 2
+            and "quote" not in s and "fast_window" not in s,
+            "expected versioned snapshot, use import-legacy for old snapshots", code="INVALID_SNAPSHOT")
+    validate(s)
+    # Canonical snapshot prices are always scaled integers, even on decimal feeds.
+    raw = {k: v for k, v in s.items() if k not in ("kind", "version")}
+    rebuilt, _ = reconcile({**raw, "price_format": "ctrader_int"})
+    require(rebuilt["bars"] == s["bars"], "snapshot contains unordered, duplicate or out-of-window bars",
+            code="INVALID_SNAPSHOT")
+    summary(s)
+
+
+def import_legacy(s: dict[str, Any]) -> dict[str, Any]:
+    require("kind" not in s and "version" not in s, "expected unversioned snapshot", code="INVALID_SNAPSHOT")
+    state = {**s, "kind": "xauusd_snapshot", "version": 2, "legacy": True}
+    validate_snapshot(state)
+    return state
 
 
 def evidence_row(row: dict[str, Any], digits: int) -> list[Any]:
@@ -452,6 +476,7 @@ def register_rules(
     Enforces anti-backdating in code: newly added or modified rules must activate
     at or after snapshot['asof']. Unmodified rules already in snapshot are preserved.
     """
+    validate_snapshot(snapshot)
     if isinstance(reg_payload, list):
         incoming_rules = reg_payload
         append_mode = False

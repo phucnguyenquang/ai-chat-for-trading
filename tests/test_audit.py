@@ -8,6 +8,7 @@ from pathlib import Path
 
 from test_xauusd import at, request, x
 from xauusd_lib.ingest import _extract_quote_dict
+from xauusd_lib.journal import _grade
 from xauusd_lib.ledger import (
     _bucket_summary,
     record_snapshot_to_ledger,
@@ -50,7 +51,7 @@ def replay(candles, **plan):
         "rules": [rule],
         "bars": {"M_5": bars},
     }
-    return x.grade_journal(state)["setups"][0]
+    return _grade(state)["setups"][0]
 
 
 class AuditRegression(unittest.TestCase):
