@@ -4,7 +4,7 @@ The Python 3.10+ CLI (`scripts/xauusd.py`, backed by the typed `scripts/xauusd_l
 
 ## Input
 
-Supply the following fields on `check` and `update` (or generate them automatically via `ingest`). Run `python3 scripts/xauusd.py schema --target <check|schedule|ingest|register|size>` to inspect the full JSON Schema.
+Supply the following fields on `check` and `update` (or generate them automatically via `ingest`). Run `python3 scripts/xauusd.py schema --target <check|update|snapshot|schedule|ingest|register|size>` to inspect the full JSON Schema.
 
 | Field | Contract |
 |---|---|
@@ -23,7 +23,7 @@ Supply the following fields on `check` and `update` (or generate them automatica
 
 ### Rules and Plans
 
-Each rule has a unique `id`, activation instant `after`, optional `expires_at`, optional rule-level `blackout_windows`, ordered `steps` (`within_bars` and `allow_same_bar` apply to steps after step 1), and a global `invalid` predicate. Each step may also attach a stage-specific `invalid` predicate.
+Each active rule has a unique `id`, optional `setup_type` for grouping, activation instant `after`, optional `expires_at`, optional rule-level `blackout_windows`, ordered `steps` (`within_bars` and `allow_same_bar` apply to steps after step 1), and a global `invalid` predicate. Each step may also attach a stage-specific `invalid` predicate.
 
 Predicates specify `period` (`H_1`, `M_15`, `M_5`) and `all` and/or `any` lists of `[field, op, value]` triples (`op` in `<`, `<=`, `>`, `>=`, `==`). Supported fields:
 - Raw OHLC: `open`, `high`, `low`, `close`
@@ -66,20 +66,43 @@ python3 scripts/xauusd.py schema [--target check]
 
 - **`ingest`**: Normalizes raw cTrader OpenAPI delta trendbars (`low` + `deltaOpen`/`deltaHigh`/`deltaClose` + `utcTimestampInMinutes`), integer/decimal OHLC dicts, or `[ts,O,H,L,C,V?]` arrays across paginated files + raw spot quotes directly into `request.json` without printing raw candles to `stdout`.
 - **`register`**: Attaches or appends (`{"append": true, "rules": [...]}`) setup rules and `blackout_windows` onto a verified snapshot (`draft.json` after Pass-1 `check`, or `next.json` mid-session after `update`), enforcing anti-backdating (`rule.after >= snapshot.asof` for newly added/modified rules) and checking `plan_warnings.intervening_zones`.
-- **`window --fast` / `update --fast`**: Reuses verified 20-session comparison `M15` bars stored in `baseline.json`, re-fetching only `min(prior_session_open, last_15_M15_bars)` (>90% fewer `M15` bars per update) while producing the exact same snapshot state as a full refresh. `update` automatically emits `zone_tolerance` and `zones` whenever zones change relative to `baseline` (0 extra tokens on quiet updates).
+- **`window --fast` / `update --fast`**: Reuses verified 20-session comparison `M15` bars stored in `baseline.json`, re-fetching only `min(prior_session_open, last_15_M15_bars)` (>90% fewer `M15` bars per update) with equivalent results when cached history is unchanged. `update` automatically emits `zone_tolerance` and `zones` whenever zones change relative to `baseline` (0 extra tokens on quiet updates).
 - **`zones`**: Uses symmetric complete-linkage clustering (`diameter <= 2 * tolerance`), full `H1` history, timeframe weights, and `PDH`/`PDL`/`PDC`/session boundary anchors (including isolated multi-timeframe opening-bar extremes), emitting `role`, `state`, `score`, `touches`, `periods` and `anchors`.
-- **`journal` & `ledger`**: Separates technical `triggered` status from `fill_status` (`filled` vs. `unfilled` / `unfilled_invalidated`), applies Bid/Ask `spread` to Ask-side fills/stops/TPs, evaluates partial-TP `weights` and `breakeven_after_tp`, and upserts session results into `reports/journal.jsonl` for expectancy analytics (`ledger --action stats`).
+- **`journal` & `ledger`**: Separates technical `triggered` status from `fill_status` (`filled`, `unfilled`, or `unknown`), applies Bid/Ask `spread` to Ask-side fills/stops/TPs, evaluates partial-TP `weights` and `breakeven_after_tp`, and upserts session results into `reports/journal.jsonl` for expectancy analytics (`ledger --action stats`).
 - **Structured errors**: Validation or coverage failures exit non-zero and emit machine-readable JSON on `stderr` (`error_code`, `message`, and `details` such as exact `missing_opens` or `BACKDATED_RULE`).
 
-## Execution and replay conventions
+## Version 2 snapshots
 
-- Supply the verified numeric `symbol_id` to ingest remote `prices` rows identified only by ID. Named rows match the exact configured broker symbol. Duplicate or missing matches and per-symbol errors produce `QUOTE_ERROR`.
-- Quote `freshness` is `fresh`, `stale`, `unknown` (no timestamp), `future`, or `closed`. `spread_ok` compares the observed spread with the cap. With a quote and a configured cap, `quote_ok` also requires a fresh timestamp during open hours.
-- Schedule requests include 14 completed M15 warm-up bars before the oldest comparison open. Full refreshes revalidate these bars. Fast refreshes reuse the baseline comparison history.
-- Registration preserves global blackout coverage through the decision cutoff. New or amended coverage takes effect after that cutoff. Include the desired future windows when replacing the calendar.
-- The journal stores `reference_entry` and `execution_price`. Trigger-close fills use the completed trigger close, adjusted to Ask for longs. Limit and stop fills use the first eligible zone boundary or a qualifying opening price. Executions outside the stop-to-first-target interval invalidate the modeled entry.
-- Realized R uses the modeled entry-to-stop distance. Execution prices incorporate the configured spread. Realized net R also includes known commission and slippage. The planning calculation continues to use the reference entry and the supplied cost budget.
-- A target touch can leave part of a trade open. Inspect `terminal`, `remaining_weight`, and `exit_time`. An unresolved fill/exit ordering produces `ambiguous_bar` and no realized R. Intrabar times are recorded at bar-close resolution. Excursions use full evaluated M5 ranges through the terminal bar and can include a fill or exit bar extreme outside the actual holding interval. A newly activated breakeven stop applies from the next M5 bar.
-- Ledger writers serialize JSONL updates using a sibling SQLite lock file. Older cutoffs cannot replace newer grades for the same key. H1 alignment uses hourly bars completed by trigger time (activation time for untriggered setups). Each statistics bucket reports sample counts for gross R, net R and excursions. Existing ledger rows retain their historical values until their source snapshots are regraded at an equal or later cutoff.
+Use `check --save` or `update --save` to produce a canonical snapshot. Snapshots carry `kind: xauusd_snapshot` and `version: 2`. Prices in their bars are always scaled integers. The original `price_format` describes future raw input. Snapshot validation checks ordered, unique and complete candles at the cutoff, prices, sessions and rule history. Raw requests can contain forming bars and are rejected by snapshot commands. Files are staged and synced before publication. Publication fails rather than exposing a partial destination when atomic hard links are unavailable.
 
-Direction breakdowns include every ledger setup with a planned direction, including pending and invalidated setups. Regrade older rows from their saved snapshots to restore missing direction fields. A bucket with zero triggers or fills omits rates and expectancy whose denominators are zero.
+### Price identity and history
+
+After independently verifying broker, exact symbol and digits, set `broker_verified` to true and provide the numeric `symbol_id` for ID-only rows. This flag records the caller’s verification. The offline helper cannot authenticate a provider. Bind unlabeled responses only to a verified request. Conflicting names, IDs, feeds and precision fail validation. ISO times require an explicit offset or Z. Reconnects require a full window with `reconnected: true`. Start a new chain for a changed connection identity.
+
+`spread_ok` tests the cap. `quote_ok` additionally requires verified non-provisional broker evidence, an open market and age from 0 through 60,000 ms. Other freshness states are `unknown`, `future`, `closed` and `stale`. A missing quote does not inherit the last price. Saved fresh observations carry both quote timestamp and decision time in `spread_history`. New global blackouts take effect after the registration cutoff. Submit the intended future calendar when replacing windows.
+
+### Zones and execution
+
+Scoring version 2 groups overlapping observations starting with the finest bar. `touches` counts raw observations. `reactions` counts independent bars. Each reaction has weight 1, 2 or 3 for M5, M15 or H1. Add the weight of each additional corroborating timeframe once and three points per distinct anchor. `reaction_size` measures the last reaction from its extreme to its close. `latest_open` dates it. A flip requires opposite sides with an intervening M5 close beyond the zone and a retest close on that side. Warnings use every qualifying zone strictly inside the reference-entry to TP1 path. Zones containing either endpoint are excluded. An empty warnings object on update clears prior warnings.
+
+- A final trigger inside an inclusive blackout is blocked. An unfilled order can be cancelled by structural invalidation, an upcoming blackout, rollover, spread above the cap or `entry_deadline` in UTC milliseconds. Trigger expiry uses `expires_at`. A known opening fill precedes a later boundary. An intrabar fill crossing an uncertain cancellation boundary has unknown fill status. Existing positions continue to receive protective exits.
+- Long entry uses Ask. Short exits use Ask. The model uses configured spread throughout, with an explicitly labeled OHLC simulation when spread is absent. A fresh matching observation available at a known fill time can corroborate entry spread. Later quotes cannot verify earlier entries. `observed_at_entry` still leaves exit costs modeled. Limit and stop orders use the eligible zone boundary or opening price. Trigger-close uses the completed candle. Intrabar fills are dated at M5 close resolution.
+- Without weights, TP1 through the penultimate TP are milestones. The final TP closes all remaining exposure. Explicit weights must sum to one. Read `terminal`, `exit_reason`, `remaining_weight` and `stopped_at` alongside `outcome`. The default `breakeven_timing` is `next_bar`. With `immediate`, a proven reversal after the specified target closes the remainder at entry. A gap through an active stop uses the adverse opening price. Targets use their planned prices. When OHLC cannot resolve the sequence the journal reports `ambiguous_bar` without realized R.
+- Gross R uses modeled execution-to-stop distance. Net R includes additional supplied commission and slippage once. Planning R uses the reference entry and cost budget. Excursions cover the holding interval. Uncertain values use `mfe_R_bounds` or `mae_R_bounds` and are excluded from exact means.
+
+### Legacy import and ledger migration
+
+~~~sh
+python3 scripts/xauusd.py import-legacy old-snapshot.json --save imported.json
+python3 scripts/xauusd.py ledger --action migrate --ledger reports/journal.jsonl --snapshot imported.json
+python3 scripts/xauusd.py ledger --action migrate --ledger reports/journal.jsonl --snapshot imported.json --out reports/journal-v2.jsonl
+python3 scripts/xauusd.py ledger --action stats --ledger reports/journal-v2.jsonl
+~~~
+
+Preview without `--out`. Repeat `--snapshot` for additional sessions or omit it to retain all original results as legacy. Check changes, exclusions and counts before publishing. Migration rejects duplicate keys, ambiguous matches, older cutoffs and existing destinations. Matched rows retain `legacy_source`. The original stays untouched. Use the same explicit `--ledger` path for subsequent recording and statistics. Roll back by selecting the original file with its matching reader. The CLI default remains `reports/journal.jsonl`.
+
+Each rule definition has a revision digest. Replacement retires earlier definitions and preserves filled positions. Candle corrections regrade the same revision. Prior grades stay in `history`. Older writes are ignored. For conflicting equal-cutoff evidence, verify the previous digest before explicitly linking the correction with `ledger SNAPSHOT --corrects DIGEST`. SQLite serializes ledger writers. Keep all ledger versions private.
+
+### Reading performance
+
+Read each source and model separately. Gross wins require a positive realized result. Trigger rate uses eligible setups, fill rate uses triggers and win rate uses resolved grades. Each expectancy reports its own sample count. Legacy precision is historical. Version 2 aggregates high-precision decimal R before rounding. Empty denominators omit rates. Gross win uncertainty uses a 95% Wilson interval with z = 1.96, a descriptive approximation that assumes independent observations. Profit factor divides gains by absolute losses and is null without losses. Drawdown starts at zero and measures peak-to-trough cumulative realized R. A nonnegative result ends a losing streak. Ordering uses exit time, then setup ID and revision for ties. Missing exit times are excluded from chronological measures. Review sample counts and cancellation, ambiguity and spread evidence breakdowns before comparing results.

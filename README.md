@@ -25,6 +25,14 @@ The typed Python engine ([scripts/xauusd.py](scripts/xauusd.py) backed by `scrip
 
 Journal results distinguish planned entry from modeled execution. Statistics count a win only when the trade has a known realized result. Each expectancy includes its sample count. A fresh, symbol-matched quote within the plan spread limit is required for an actionable broker review.
 
+## Version 2 upgrade
+
+Use a fresh `check` to start a new chain. Set `broker_verified: true` only after verifying the connection, symbol and precision. Pass the broker's numeric `symbol_id` for ID-only data. Without verified metadata a quote cannot pass the actionability gate.
+
+The engine now validates completed-candle snapshots at each replay boundary. Registration checks every qualifying zone before limiting the displayed list. The journal separates technical signals from modeled fills, reports uncertain excursions as bounds and preserves changed setup definitions. Immediate breakeven is opt-in. Existing rules use the next M5 candle.
+
+The [upgrade and replay guide](docs/candle-helper.md#version-2-snapshots) covers old snapshots, immutable revisions, migration previews, rollback and statistics. Legacy records remain readable. Avoid pooling estimates across feeds, model versions or evidence classes. All grades are simulations, including cases with a recorded entry spread.
+
 ## Running the project
 
 Open this directory with the relevant price connectors and external news access. Python 3.10+ (stdlib only) runs the local candle helper and offline test suite.
