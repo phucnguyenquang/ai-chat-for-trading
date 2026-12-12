@@ -209,7 +209,7 @@ def risk(plan: dict[str, Any], digits: int, quote_summary: dict[str, Any] | None
         out["max_spread"] = fmt(max_sp, digits)
         if quote_summary is not None:
             out["spread_ok"] = price(quote_summary["spread"]) <= max_sp
-            out["quote_ok"] = out["spread_ok"] and quote_summary.get("freshness") == "fresh"
+            out["quote_ok"] = out["spread_ok"] and quote_summary.get("broker_verified", False) and quote_summary.get("freshness") == "fresh"
 
     return out
 

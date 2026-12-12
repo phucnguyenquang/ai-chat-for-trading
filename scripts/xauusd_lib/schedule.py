@@ -34,7 +34,7 @@ def parse_asof(value: Any) -> int:
         "asof must be UTC ms integer or ISO-8601 string",
         code="INVALID_ASOF",
     )
-    dt = datetime.fromisoformat(value)
+    dt = datetime.fromisoformat(value.removesuffix("Z") + "+00:00" if value.endswith("Z") else value)
     require(
         dt.tzinfo is not None,
         "ISO-8601 asof must include timezone offset",

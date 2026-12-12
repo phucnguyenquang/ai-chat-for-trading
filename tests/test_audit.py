@@ -126,7 +126,8 @@ class AuditRegression(unittest.TestCase):
                 "targets": [101],
                 "max_spread": 1,
             }
-            self.assertEqual(x.risk(plan, 2, quote)["quote_ok"], status == "fresh")
+            self.assertFalse(x.risk(plan, 2, quote)["quote_ok"])
+            self.assertEqual(x.risk(plan, 2, dict(quote, broker_verified=True))["quote_ok"], status == "fresh")
 
     def test_ledger_concurrency_cutoff_and_alignment(self):
         early = x.review(request("08:46"))[1]

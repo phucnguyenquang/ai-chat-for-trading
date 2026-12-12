@@ -244,6 +244,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+for mode in ("check","ingest"):
+    SCHEMAS[mode]["properties"].update(symbol_id={"type":"integer","minimum":1},
+                                        broker_verified={"type":"boolean"})
+
 SCHEMAS["snapshot"] = {
     **SCHEMAS["check"],
     "title": "Canonical XAUUSD snapshot",

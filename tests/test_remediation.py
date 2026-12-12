@@ -54,3 +54,50 @@ class SnapshotTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 x.publish(path, {"changed": True})
             self.assertEqual(path.read_text(), "{}")
+
+
+class IdentityTests(unittest.TestCase):
+    def test_actions(self):
+        r = dict(request("08:46"), symbol="XAUUSD.c", symbol_id=7, broker_verified=True)
+        r["rules"][0]["plan"]["max_spread"] = 1
+
+        def eligible():
+            return x.review(r)[0]["plans"]["fixture"]["quote_ok"]
+
+        for age, allowed in [(60000, True), (60001, False), (-1, False)]:
+            r["quote"] = {
+                "bid": 10000000, "ask": 10001000, "timestamp": r["asof"] - age, "symbolId": 7
+            }
+            self.assertEqual(eligible(), allowed)
+        r["quote"]["timestamp"] = r["asof"]
+        r["provisional"] = True
+        self.assertFalse(eligible())
+        for fields in ({"symbolName": "XAUUSD"}, {"symbolId": 8}, {"symbol": "OTHER"}):
+            r["quote"] = dict(bid=10000000, ask=10001000, **fields)
+            with self.assertRaises(ValueError):
+                eligible()
+        del r["quote"]
+        r["bars"]["M_5"][0]["symbolId"] = 4
+        with self.assertRaises(ValueError):
+            eligible()
+
+    def test_nested_and_time(self):
+        from xauusd_lib.identity import extract_quote
+        from xauusd_lib.ingest import _parse_bar_timestamp
+
+        q = {"symbolId": 7, "bid": 1, "ask": 2}
+        with self.assertRaises(ValueError):
+            extract_quote(q, "XAUUSD")
+        for invalid in (
+            {"symbol": "bad", "data": q},
+            {"prices": [q, q]},
+            {"data": q, "result": q},
+        ):
+            with self.assertRaises(ValueError):
+                extract_quote(invalid, "XAUUSD", 7)
+        with self.assertRaises(ValueError):
+            _parse_bar_timestamp({"time": "2026-12-11T08:00:00"})
+        self.assertEqual(
+            _parse_bar_timestamp({"time": "2026-12-11T08:00:00+07:00"}),
+            x.parse_asof("2026-12-11T01:00:00Z"),
+        )

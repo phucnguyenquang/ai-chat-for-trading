@@ -7,6 +7,7 @@ from typing import Any
 
 from .constants import FIELDS, PERIOD, PRICE_FORMATS, SCALE
 from .errors import HelperError, require
+from .identity import check_identity, extract_quote
 from .indicators import (
     BarIndex,
     bar_index,
@@ -39,6 +40,9 @@ def validate(req: dict[str, Any]) -> None:
         "invalid precision",
         code="PRECISION_ERROR",
     )
+    require(type(req.get("broker_verified",False)) is bool and
+            ("symbol_id" not in req or (type(req["symbol_id"]) is int and req["symbol_id"] > 0)),
+            "invalid broker verification metadata", code="INVALID_INSTRUMENT")
     price_format = req.get("price_format", "ctrader_int")
     require(
         price_format in PRICE_FORMATS,
@@ -108,7 +112,7 @@ def validate(req: dict[str, Any]) -> None:
 
     if req.get("quote") is not None:
         normalize_quote(
-            req["quote"],
+            extract_quote(req["quote"], req["symbol"], req.get("symbol_id"), req["feed"], req["digits"]),
             digits,
             price_format,
             req["asof"],
@@ -191,6 +195,8 @@ def reconcile(
     price_format = req.get("price_format", "ctrader_int")
     use_fast = fast or bool(req.get("fast_window", False))
     if old is not None:
+        for field in ("broker_verified", "symbol_id"):
+            require(req.get(field)==old.get(field), f"{field} changed: rebuild", code="REBUILD_REQUIRED")
         for k in (
             "instrument",
             "feed",
@@ -255,6 +261,7 @@ def reconcile(
     for p, step in PERIOD.items():
         incoming: dict[int, dict[str, Any]] = {}
         for r in req["bars"][p]:
+            check_identity(r,req["symbol"],req.get("symbol_id"),req["feed"],req["digits"],"INVALID_INSTRUMENT")
             t = r["timestamp"]
             require(
                 type(t) is int and t % step == 0,
@@ -387,7 +394,7 @@ def review(
     open_now = is_market_open(req)
     quote_summary = (
         normalize_quote(
-            req["quote"],
+            extract_quote(req["quote"], req["symbol"], req.get("symbol_id"), req["feed"], req["digits"]),
             req["digits"],
             price_format,
             req["asof"],
@@ -397,6 +404,10 @@ def review(
         else None
     )
     s, revisions = reconcile(req, old, fast=fast)
+    if old and old.get("legacy"):
+        s["legacy"] = True
+    if quote_summary is not None:
+        quote_summary["broker_verified"] = bool(s.get("broker_verified") and not s.get("provisional") and not s.get("legacy"))
     index = bar_index(s)
     metrics = summary(s, index)
     tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}
@@ -461,7 +472,7 @@ def review(
             }
             if spread_checks:
                 tick["spread_ok"] = spread_checks
-                tick["quote_ok"] = {key: ok and quote_summary.get("freshness") == "fresh"
+                tick["quote_ok"] = {key: ok and quote_summary["broker_verified"] and quote_summary.get("freshness") == "fresh"
                                     for key, ok in spread_checks.items()}
     return tick, s
 
