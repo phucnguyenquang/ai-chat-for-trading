@@ -18,7 +18,7 @@ from xauusd_lib.pricing import normalize_quote
 from xauusd_lib.reconcile import register_rules
 
 
-def replay(candles, **plan):
+def replay(candles, *, context=None, **plan):
     start = at(11, "08:00")
     bars = [
         dict(
@@ -51,6 +51,7 @@ def replay(candles, **plan):
         "rules": [rule],
         "bars": {"M_5": bars},
     }
+    state.update(context or {})
     return _grade(state)["setups"][0]
 
 

@@ -186,3 +186,37 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(result["mfe_R_bounds"], ["0", "10"])
         result = replay(b + [(100, 120, 100, 120)], entry=100, stop=99, targets=[101])
         self.assertEqual(result["mfe_R"], "1.00")
+
+
+class EligibilityTests(unittest.TestCase):
+    def test_eligibility(self):
+        from test_audit import replay
+        from test_xauusd import at
+
+        trigger = at(11, "08:05")
+        candles = [(100, 100, 100, 100), (100, 101, 99, 100)]
+        plan = {"entry": 99, "stop": 98, "entry_mode": "limit", "targets": [102]}
+        for deadline, status in [
+            (trigger, "unfilled"),
+            (trigger + 1, "unknown"),
+            (trigger + 300000, "filled"),
+        ]:
+            r = replay(candles, entry_deadline=deadline, **plan)
+            self.assertEqual(r["fill_status"], status)
+        r = replay(candles, max_spread=0.1, costs={"spread": 0.2})
+        self.assertEqual(r["cancel_reason"], "modeled_spread")
+        r = replay(candles, max_spread=0.2, costs={"spread": 0.2})
+        self.assertEqual(r["spread_evidence"], "modeled")
+        future = {
+            "spread_history": [
+                {"observed": trigger + 1, "timestamp": trigger, "spread": "0.5"}
+            ]
+        }
+        self.assertEqual(
+            r, replay(candles, max_spread=0.2, costs={"spread": 0.2}, context=future)
+        )
+        context = {"blackout_windows": [{"start": trigger + 1, "end": trigger + 60000}]}
+        self.assertEqual(
+            replay(candles, context=context, **plan)["fill_status"], "unknown"
+        )
+        self.assertEqual(replay(candles, context=context)["fill_status"], "filled")

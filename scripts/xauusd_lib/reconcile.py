@@ -162,6 +162,9 @@ def validate(req: dict[str, Any]) -> None:
                 validate_predicate(step["invalid"], req, rule["after"])
         if "plan" in rule:
             risk(rule["plan"], digits)
+            deadline=rule["plan"].get("entry_deadline")
+            if deadline is not None:
+                require(type(deadline) is int and rule["after"]<deadline<=end,"invalid entry deadline",code="INVALID_PLAN")
 
 
 def fetch_from(old: dict[str, Any], fast: bool = False) -> dict[str, int]:
@@ -347,6 +350,14 @@ def validate_snapshot(s: dict[str, Any]) -> None:
     rebuilt, _ = reconcile({**raw, "price_format": "ctrader_int"})
     require(rebuilt["bars"] == s["bars"], "snapshot contains unordered, duplicate or out-of-window bars",
             code="INVALID_SNAPSHOT")
+    previous=-1
+    for q in s.get("spread_history",[]):
+        require(s.get("broker_verified") and not s.get("provisional") and not s.get("legacy")
+                and type(q["observed"]) is int and type(q["timestamp"]) is int
+                and previous<=q["observed"]<=s["asof"] and 0<=q["observed"]-q["timestamp"]<=60000
+                and is_market_open(s,q["observed"]) and Decimal(q["spread"])>=0,
+                "invalid historical spread evidence",code="INVALID_QUOTE")
+        previous=q["observed"]
     for archived in s.get("retired", []):
         rule = archived["rule"]
         require(type(archived["at"]) is int and s["session"][1] <= archived["at"] <= s["asof"]
@@ -417,6 +428,12 @@ def review(
         s["legacy"] = True
     if quote_summary is not None:
         quote_summary["broker_verified"] = bool(s.get("broker_verified") and not s.get("provisional") and not s.get("legacy"))
+        if quote_summary["broker_verified"] and quote_summary["freshness"]=="fresh":
+            history=list(s.get("spread_history",[]))
+            point={"observed":s["asof"],"timestamp":quote_summary["timestamp"],"spread":quote_summary["spread"]}
+            if not history or point!=history[-1]:
+                history.append(point)
+            s["spread_history"]=history
     index = bar_index(s)
     metrics = summary(s, index)
     tick: dict[str, Any] = {"feed": s["feed"], "symbol": s["symbol"], "asof": s["asof"]}

@@ -150,6 +150,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                                     "minItems": 2,
                                     "maxItems": 2,
                                 },
+                                "entry_deadline":{"type":"integer"},
                                 "entry_mode": {"enum": list(ENTRY_MODES)},
                                 "stop": {"type": ["string", "number"]},
                                 "targets": {"type": "array", "minItems": 1},

@@ -73,6 +73,36 @@ def digest(obj: Any) -> str:
     ).hexdigest()
 
 
+def _cancellation(
+    s: dict[str, Any], rule: dict[str, Any], trigger: int, invalid: int | None
+) -> tuple[int, str]:
+    plan = rule["plan"]
+    candidates = [(s["asof"] + 1, "pending")]
+    if invalid is not None:
+        candidates.append((invalid, "invalidation"))
+    if plan.get("entry_deadline") is not None:
+        candidates.append((plan["entry_deadline"], "entry_deadline"))
+    for source in (s, rule):
+        for w in source.get("blackout_windows") or []:
+            if w["end"] >= trigger:
+                candidates.append((max(trigger, w["start"]), "blackout"))
+    if "session" in s:
+        _, start, end = s["session"]
+        finish = next((a for a, b in s["breaks"] if b == end), end)
+        if trigger < start + 900000:
+            candidates.append((trigger, "rollover"))
+        candidates.append((finish - 900000, "rollover"))
+    cap = plan.get("max_spread")
+    if cap is not None:
+        configured = (plan.get("costs") or {}).get("spread")
+        if configured is not None and price(configured) > price(cap):
+            candidates.append((trigger, "modeled_spread"))
+        for q in s.get("spread_history", []):
+            if q["observed"] >= trigger and price(q["spread"]) > price(cap):
+                candidates.append((q["observed"], "observed_spread"))
+    return min(candidates)
+
+
 def _grade(s: dict[str, Any]) -> dict[str, Any]:
     digits = s["digits"]
     m5_bars = s["bars"]["M_5"]
@@ -148,7 +178,11 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
             be_after_tp: int | None = plan.get("breakeven_after_tp")
 
             post_bars = [r for r in m5_bars if r["timestamp"] >= trig_time]
-            filled = entry_mode == "trigger_close"
+            deadline, reason = _cancellation(s, rule, trig_time, post_inv_time)
+            filled = entry_mode == "trigger_close" and deadline > trig_time
+            entry["spread_evidence"] = (
+                "modeled" if (costs_obj or {}).get("spread") is not None else "unknown"
+            )
             if filled:
                 trigger_period = next(e[2] for e in ev if e[0] == "triggered")
                 trigger_bar = next(
@@ -175,6 +209,7 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
             realized_gross_gain = Decimal(0)
             remaining_weight = Decimal(1)
             bars_after_fill = 0
+            intrabar_entry = False
 
             if filled and (
                 sign * (entry_i - stop_i) <= 0 or sign * (targets_i[0] - entry_i) <= 0
@@ -190,8 +225,7 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
 
                 intrabar_fill = False
                 if not filled:
-                    # If structural invalidation already closed prior to this bar while unfilled, cancel order.
-                    if post_inv_time is not None and r["timestamp"] >= post_inv_time:
+                    if r["timestamp"] >= deadline:
                         cancelled_unfilled = True
                         outcome = "unfilled_invalidated"
                         break
@@ -203,11 +237,18 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
                         intrabar_fill = fill != r["open"] + (
                             spread_i if sign == 1 else 0
                         )
+                        intrabar_entry = intrabar_fill
+                        if intrabar_fill and deadline < bar_close:
+                            outcome = "ambiguous_bar"
+                            entry["cancel_reason"] = reason
+                            entry["fill_uncertain"] = True
+                            terminal = True
+                            break
                         filled = True
-                        filled_at = bar_close
+                        filled_at = bar_close if intrabar_fill else r["timestamp"]
                         outcome = "open"
                     else:
-                        if post_inv_time is not None and bar_close >= post_inv_time:
+                        if bar_close >= deadline:
                             cancelled_unfilled = True
                             outcome = "unfilled_invalidated"
                             break
@@ -356,6 +397,32 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
                     exit_time = bar_close
                     break
 
+            if not filled and not terminal:
+                if not cancelled_unfilled and deadline <= s["asof"]:
+                    cancelled_unfilled = True
+                    outcome = "unfilled_invalidated"
+                if cancelled_unfilled:
+                    entry["cancel_reason"] = (
+                        reason
+                        if deadline <= s["asof"]
+                        and (entry_mode != "trigger_close" or deadline <= trig_time)
+                        else "outside_plan"
+                    )
+            if (
+                filled
+                and filled_at is not None
+                and not (bars_after_fill and intrabar_entry)
+            ):
+                observations = [
+                    q
+                    for q in s.get("spread_history", [])
+                    if q["observed"] <= filled_at
+                    and 0 <= filled_at - q["timestamp"] <= 60000
+                ]
+                if observations:
+                    entry["entry_quote"] = observations[-1]
+                    if price(observations[-1]["spread"]) == spread_dec:
+                        entry["spread_evidence"] = "observed_at_entry"
             entry_dec = Decimal(entry_i) / SCALE if filled else reference_entry
             loss_dec = sign * (entry_dec - stop_dec)
             loss_i = int(loss_dec * SCALE)
@@ -365,7 +432,11 @@ def _grade(s: dict[str, Any]) -> dict[str, Any]:
                 {
                     "direction": plan["direction"],
                     "triggered_at": trig_time,
-                    "fill_status": "filled" if filled else "unfilled",
+                    "fill_status": "unknown"
+                    if entry.get("fill_uncertain")
+                    else "filled"
+                    if filled
+                    else "unfilled",
                     "filled_at": filled_at,
                     "reference_entry": fmt(reference_entry, digits),
                     "execution_price": fmt(entry_dec, digits) if filled else None,
