@@ -33,11 +33,19 @@ The [benchmark](../tests/benchmark_tokens.py) counts tokens with `o200k_base` ov
 
 | Interval | Full candles | One-bar overlap | Candles revalidated locally | Full review output | Update output |
 |---|---:|---:|---:|---:|---:|
-| 08:15–08:46 | 9,859 | 426 | 9,859 | 1,510 | 951 |
-| 09:51–09:53 | 10,525 | 130 | 10,525 | 1,513 | 255 |
+| 08:15–08:46 | 9,859 | 426 | 9,859 | 1,638 | 1,078 |
+| 09:51–09:53 | 10,525 | 130 | 10,525 | 1,640 | 255 |
 
-The ~1,510-token `check` output includes context (`H1_EMA20`, session VWAP, relative volume, `M15_TR14_regime`, time-price profile, and `killzones`), session extremes (with `PDC`), coverage, recent bars, rule events/plans, and up to 10 scored structural `zones` with `role` and `state`. On active structural intervals (`08:15–08:46`), `update` automatically includes the updated `zones` table (`951` tokens); on quiet follow-ups (`09:51–09:53`) where `zones` are unchanged, `update` omits `zones` and emits only `255` tokens while `window --fast` cuts 20-session `M15` network fetches by >90%.
+The version 2 review adds distinct reaction counts, reaction sizes and the scoring version. Compared with baseline `3a00780`, review output increased by 128 and 127 tokens respectively. The active update added 127 tokens. The quiet update stayed at 255. This fixture does not contain 20 comparison sessions. The separate synthetic window test verifies the greater-than-90% M15 reduction.
 
 ## Audit regression coverage
 
-The 36-test suite includes seven audit regressions in [test_audit.py](../tests/test_audit.py). They exercise modeled trigger-close pricing, 64 seeded post-exit candle mutations, partial positions, ambiguous fill-bar targets, prospective calendar changes, per-symbol quote selection and timestamp checks, overlapping ledger writers, stale writes, direction counts for pending and invalidated setups with zero fills, trigger-time H1 attribution, and the first M15 comparison slot from the generated schedule. Full and fast replay parity remains covered by the existing randomized update chains. The two benchmark fixture intervals reproduce the token counts above after sharing candle indexes and session extremes within a review.
+All 51 tests passed locally on Python 3.10.22, 3.11.18, 3.12.16, 3.13.18 and 3.15.3. The 3.10–3.13 versions match the CI matrix. Compilation, strict mypy across 17 source files and Ruff passed. Tests use synthetic cases and frozen input. They cannot verify live broker execution or establish future expectancy.
+
+- [Original regressions](../tests/test_audit.py) cover 64 seeded post-exit mutations, partial positions, fill uncertainty, prospective calendars, quote freshness, concurrent ledger writers, stale grades, direction counts, trigger-time H1 attribution and comparison warm-up.
+- [Version 2 regressions](../tests/test_remediation.py) cover cutoff leakage, legacy import, failed publication, identity conflicts, timezone offsets, quote age boundaries, provisional feeds, reconnects, immutable history, equal-cutoff corrections and migration without overwrite.
+- Execution tests compare 100 seeded long and short paths with nonzero spread and commission. The same reversal yields +0.25R with immediate breakeven and +0.75R with next-bar activation. A gap through the stop can lose more than 1R. A target exit at +1R excludes a later move to +20R. Uncertain holding intervals produce bounds.
+- The frozen 09:51 case has 28 qualifying zones. Registration warns about a barrier outside the displayed ten. An isolated extreme on three timeframes counts as one reaction.
+- The analytics fixture checks sub-centesimal R, zero-loss profit factor, Wilson bounds, tied exit times, a two-loss streak, 2R drawdown, missing net results and reversed row order.
+
+For release, run the commands above on a clean checkout, repeat the suite on the supported Python matrix and preview any migration against a disposable copy. Retain source records and review the [migration procedure](candle-helper.md#legacy-import-and-ledger-migration) before selecting a new ledger.

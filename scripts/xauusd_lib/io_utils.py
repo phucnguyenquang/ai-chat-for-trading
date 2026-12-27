@@ -44,15 +44,8 @@ def publish(path: Path, obj: Any) -> None:
                     code="SNAPSHOT_EXISTS",
                     path=str(path),
                 ) from exc
-            if exc.errno in (errno.EXDEV, errno.EPERM, errno.ENOTSUP, errno.EACCES):
-                # Fallback for filesystems without hardlinks (e.g., exFAT/SMB/Windows).
-                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                try:
-                    os.write(fd, payload.encode("utf-8"))
-                finally:
-                    os.close(fd)
-            else:
-                raise
+            # Never expose a partially written destination on unsupported filesystems.
+            raise HelperError("atomic no-replace publication unavailable", code="PUBLISH_FAILED") from exc
     finally:
         if os.path.exists(tmp_name):
             os.unlink(tmp_name)

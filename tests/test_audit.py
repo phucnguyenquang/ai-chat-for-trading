@@ -8,6 +8,7 @@ from pathlib import Path
 
 from test_xauusd import at, request, x
 from xauusd_lib.ingest import _extract_quote_dict
+from xauusd_lib.journal import _grade
 from xauusd_lib.ledger import (
     _bucket_summary,
     record_snapshot_to_ledger,
@@ -17,7 +18,7 @@ from xauusd_lib.pricing import normalize_quote
 from xauusd_lib.reconcile import register_rules
 
 
-def replay(candles, **plan):
+def replay(candles, *, context=None, **plan):
     start = at(11, "08:00")
     bars = [
         dict(
@@ -50,7 +51,8 @@ def replay(candles, **plan):
         "rules": [rule],
         "bars": {"M_5": bars},
     }
-    return x.grade_journal(state)["setups"][0]
+    state.update(context or {})
+    return _grade(state)["setups"][0]
 
 
 class AuditRegression(unittest.TestCase):
@@ -125,7 +127,8 @@ class AuditRegression(unittest.TestCase):
                 "targets": [101],
                 "max_spread": 1,
             }
-            self.assertEqual(x.risk(plan, 2, quote)["quote_ok"], status == "fresh")
+            self.assertFalse(x.risk(plan, 2, quote)["quote_ok"])
+            self.assertEqual(x.risk(plan, 2, dict(quote, broker_verified=True))["quote_ok"], status == "fresh")
 
     def test_ledger_concurrency_cutoff_and_alignment(self):
         early = x.review(request("08:46"))[1]

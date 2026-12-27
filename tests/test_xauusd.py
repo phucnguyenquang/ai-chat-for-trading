@@ -10,6 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import xauusd as x
+from xauusd_lib.journal import _grade
 
 RAW = json.loads((ROOT / "tests/fixtures/xauusd-20261211.json").read_text())
 
@@ -880,7 +881,7 @@ class Replay(unittest.TestCase):
         state["rules"][1]["plan"]["entry"] = "3644.90"
         state["rules"][1]["plan"]["stop"] = "3640.00"
 
-        graded = {r["id"]: r for r in x.grade_journal(state)["setups"]}
+        graded = {r["id"]: r for r in _grade(state)["setups"]}
         self.assertEqual(graded["short_ask_stop"]["outcome"], "stop")
         self.assertEqual(graded["short_ask_stop"]["execution_basis"], "bid_ask_spread")
         self.assertEqual(graded["long_ask_unfilled"]["fill_status"], "unfilled")
@@ -1190,7 +1191,7 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "profile_step changed"):
             x.review(r2, base_s)
 
-        # 3. Unweighted multi-TP that hits TP1 then reverses to stop does not fabricate realized_gross_R
+        # 3. Unweighted multi-TP that hits TP1 then reverses to stop is a full stop in model v2
         t0 = at(11, "08:00")
         unweighted_state = {
             "feed": "synthetic",
@@ -1222,10 +1223,11 @@ class Replay(unittest.TestCase):
                 }
             ],
         }
-        g_item = x.grade_journal(unweighted_state)["setups"][0]
+        g_item = _grade(unweighted_state)["setups"][0]
         self.assertEqual(g_item["outcome"], "tp1")
         self.assertEqual(g_item["stopped_at"], t0 + 900000)
-        self.assertNotIn("realized_gross_R", g_item)
+        self.assertEqual(g_item["realized_gross_R"], "-1.00")
+        self.assertEqual(g_item["exit_reason"], "stop")
 
     def test_register_closed_market_array_ingest_stale_quote_and_plan_warnings(self):
         # 1. Closed-market weekend schedule & review flags (Saturday 2026-12-12 12:00+07)

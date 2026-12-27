@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from .constants import FIELDS, PERIOD, PRICE_FORMATS
 from .errors import require
+from .identity import check_identity
+from .identity import extract_quote as _extract_quote_dict
 from .pricing import normalize_quote
 from .reconcile import fetch_from
-from .schedule import build_schedule, parse_asof, to_utc_ms
+from .schedule import build_schedule, parse_asof
 
 
 def _resolve_path(path_str: str, base_dir: Path) -> Path:
@@ -42,19 +43,21 @@ def _parse_bar_timestamp(raw: dict[str, Any]) -> int:
             # Auto-promote epoch seconds if < 10^11
             return ts * 1000 if ts < 100_000_000_000 else ts
         if isinstance(ts, str):
-            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-            return to_utc_ms(dt)
+            return parse_asof(ts)
     if "utcTimestampInMinutes" in raw and raw["utcTimestampInMinutes"] is not None:
         mins = raw["utcTimestampInMinutes"]
-        require(type(mins) is int, "utcTimestampInMinutes must be integer", code="INVALID_BAR_TIME")
+        require(
+            type(mins) is int,
+            "utcTimestampInMinutes must be integer",
+            code="INVALID_BAR_TIME",
+        )
         return int(mins) * 60_000
     if "time" in raw and raw["time"] is not None:
         t_val = raw["time"]
         if type(t_val) is int:
             return t_val * 1000 if t_val < 100_000_000_000 else t_val
         if isinstance(t_val, str):
-            dt = datetime.fromisoformat(t_val.replace("Z", "+00:00"))
-            return to_utc_ms(dt)
+            return parse_asof(t_val)
     raise ValueError("bar missing timestamp / utcTimestampInMinutes / time")
 
 
@@ -77,7 +80,11 @@ def _normalize_raw_bar(raw: Any, price_format: str) -> dict[str, Any]:
             arr_bar["volume"] = int(raw[5])
         return arr_bar
 
-    require(isinstance(raw, dict), "raw bar must be an object or OHLCV array", code="INVALID_OHLC")
+    require(
+        isinstance(raw, dict),
+        "raw bar must be an object or OHLCV array",
+        code="INVALID_OHLC",
+    )
     ts = _parse_bar_timestamp(raw)
     # Handle cTrader OpenAPI relative delta trendbars (low + deltaOpen/deltaHigh/deltaClose).
     if (
@@ -113,44 +120,17 @@ def _normalize_raw_bar(raw: Any, price_format: str) -> dict[str, Any]:
     return bar
 
 
-def _extract_quote_dict(payload: Any, symbol: str, symbol_id: Any = None) -> dict[str, Any]:
-    if isinstance(payload, dict):
-        error = payload.get("error") or payload.get("errorCode")
-        require(not error, f"broker quote error: {error}", code="QUOTE_ERROR")
-        if "bid" in payload and "ask" in payload:
-            name = payload.get("symbolName", payload.get("symbol"))
-            require(name is None or name == symbol, "quote symbol mismatch", code="QUOTE_ERROR")
-            require(symbol_id is None or payload.get("symbolId", symbol_id) == symbol_id,
-                    "quote symbol ID mismatch", code="QUOTE_ERROR")
-            return payload
-        for key in ("prices", "quote", "spot", "data", "result"):
-            inner = payload.get(key)
-            if isinstance(inner, dict):
-                return _extract_quote_dict(inner, symbol, symbol_id)
-            if isinstance(inner, list):
-                candidates = []
-                for row in inner:
-                    if not isinstance(row, dict):
-                        continue
-                    name = row.get("symbolName", row.get("symbol"))
-                    ident = row.get("symbolId")
-                    if name is not None and name != symbol:
-                        continue
-                    if ident is not None and symbol_id is not None and ident != symbol_id:
-                        continue
-                    if (name == symbol or (symbol_id is not None and ident == symbol_id)
-                            or (key != "prices" and len(inner) == 1 and name is None and ident is None)):
-                        candidates.append(row)
-                require(len(candidates) == 1, "expected one quote for verified symbol", code="QUOTE_ERROR")
-                return _extract_quote_dict(candidates[0], symbol, symbol_id)
-    require(False, "unrecognized quote payload shape", code="QUOTE_ERROR")
-    return {}
-
-
-def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+def ingest_feed(
+    cfg: dict[str, Any], base_dir: Path
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Build a normalized check/update request JSON directly from raw feed dump files."""
     asof_ms = parse_asof(cfg["asof"])
     fast = bool(cfg.get("fast_window", False))
+    require(
+        not fast or not cfg.get("reconnected"),
+        "reconnect requires full refresh",
+        code="REBUILD_REQUIRED",
+    )
     baseline: dict[str, Any] | None = None
     if cfg.get("baseline_file"):
         base_path = _resolve_path(cfg["baseline_file"], base_dir)
@@ -160,7 +140,9 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         feed = cfg.get("feed", baseline["feed"])
         symbol = cfg.get("symbol", baseline["symbol"])
         digits = cfg.get("digits", baseline["digits"])
-        price_format = cfg.get("price_format", baseline.get("price_format", "ctrader_int"))
+        price_format = cfg.get(
+            "price_format", baseline.get("price_format", "ctrader_int")
+        )
         provisional = cfg.get("provisional", baseline.get("provisional", False))
         session = baseline["session"]
         breaks = baseline["breaks"]
@@ -178,11 +160,17 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         digits = cfg["digits"]
         price_format = cfg.get("price_format", "ctrader_int")
         provisional = bool(cfg.get("provisional", False))
-        require(price_format in PRICE_FORMATS, "invalid price_format", code="INVALID_PRICE_FORMAT")
+        require(
+            price_format in PRICE_FORMATS,
+            "invalid price_format",
+            code="INVALID_PRICE_FORMAT",
+        )
 
         if cfg.get("schedule_file"):
             sched_cfg = json.loads(
-                _resolve_path(cfg["schedule_file"], base_dir).read_text(encoding="utf-8")
+                _resolve_path(cfg["schedule_file"], base_dir).read_text(
+                    encoding="utf-8"
+                )
             )
         elif cfg.get("schedule_config"):
             sched_cfg = dict(cfg["schedule_config"])
@@ -193,7 +181,9 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         session = sched["session"]
         breaks = sched["breaks"]
         since = cfg.get("since", sched["since"])
-        comparison_sessions = cfg.get("comparison_sessions", sched["comparison_sessions"])
+        comparison_sessions = cfg.get(
+            "comparison_sessions", sched["comparison_sessions"]
+        )
         if cfg.get("rules_file"):
             rules = json.loads(
                 _resolve_path(cfg["rules_file"], base_dir).read_text(encoding="utf-8")
@@ -206,6 +196,21 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         starts = since
         mode = "check"
 
+    identity = {
+        k: cfg.get(k, (baseline or {}).get(k)) for k in ("symbol_id", "broker_verified")
+    }
+    if baseline is not None:
+        for k, value in {
+            **identity,
+            "feed": feed,
+            "symbol": symbol,
+            "digits": digits,
+        }.items():
+            require(
+                value == baseline.get(k),
+                f"{k} changed: rebuild",
+                code="REBUILD_REQUIRED",
+            )
     bars_files = cfg["bars_files"]
     require(
         isinstance(bars_files, dict) and set(bars_files) == set(PERIOD),
@@ -223,7 +228,31 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
             raw_payload = json.loads(
                 _resolve_path(f_str, base_dir).read_text(encoding="utf-8")
             )
+            if isinstance(raw_payload, dict):
+                for obj in (
+                    raw_payload,
+                    raw_payload.get("result"),
+                    raw_payload.get("data"),
+                ):
+                    if isinstance(obj, dict):
+                        check_identity(
+                            obj,
+                            symbol,
+                            identity["symbol_id"],
+                            feed,
+                            digits,
+                            "INVALID_INSTRUMENT",
+                        )
             for raw_item in _extract_bar_list(raw_payload):
+                if isinstance(raw_item, dict):
+                    check_identity(
+                        raw_item,
+                        symbol,
+                        identity["symbol_id"],
+                        feed,
+                        digits,
+                        "INVALID_INSTRUMENT",
+                    )
                 norm = _normalize_raw_bar(raw_item, price_format)
                 t = norm["timestamp"]
                 if t < starts[p] or t + step > asof_ms:
@@ -254,6 +283,9 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         "rules": rules,
         "bars": merged_bars,
     }
+    req_out.update({k: v for k, v in identity.items() if v is not None})
+    if cfg.get("reconnected"):
+        req_out["reconnected"] = True
     if fast and baseline is not None:
         req_out["fast_window"] = True
     if blackout_windows is not None:
@@ -271,7 +303,9 @@ def ingest_feed(cfg: dict[str, Any], base_dir: Path) -> tuple[dict[str, Any], di
         )
     open_now = not any(a <= asof_ms < b for a, b in breaks)
     if raw_quote is not None:
-        raw_quote = _extract_quote_dict(raw_quote, symbol, cfg.get("symbol_id"))
+        raw_quote = _extract_quote_dict(
+            raw_quote, symbol, identity["symbol_id"], feed, digits
+        )
         req_out["quote"] = raw_quote
         quote_summary = normalize_quote(
             raw_quote, digits, price_format, asof_ms, market_open=open_now
